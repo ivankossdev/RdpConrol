@@ -55,5 +55,26 @@ namespace RdpMonitorApp
                     _attempts.Remove(ip);
             }
         }
+
+        // Возвращает копию данных для статистики: IP, кол-во попыток, время последней попытки (локальное)
+        public Dictionary<string, (int Count, DateTime LastAttempt)> GetStatistics()
+        {
+            lock (_lock)
+            {
+                var result = new Dictionary<string, (int, DateTime)>(StringComparer.OrdinalIgnoreCase);
+                foreach (var kvp in _attempts)
+                {
+                    if (kvp.Value.Count > 0)
+                    {
+                        var last = kvp.Value.OrderByDescending(t => t).FirstOrDefault();
+                        result[kvp.Key] = (kvp.Value.Count, last.ToLocalTime());
+                    }
+                }
+                return result;
+            }
+        }
+
+        // Проверка, есть ли IP в белом списке
+        public bool IsWhiteListed(string ip) => _whiteList.Contains(ip);
     }
 }

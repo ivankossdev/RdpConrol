@@ -1,15 +1,13 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net;
 using System.Net.NetworkInformation;
 
 namespace RdpMonitorApp
 {
     public static class NetworkAdapterHelper
     {
-        /// <summary>
-        /// Выводит в консоль таблицу со всеми сетевыми адаптерами (имя, статус, тип, скорость, IP)
-        /// </summary>
         public static void PrintNetworkAdapters()
         {
             var adapters = NetworkInterface.GetAllNetworkInterfaces();
@@ -20,7 +18,6 @@ namespace RdpMonitorApp
 
             foreach (var adapter in adapters)
             {
-                // Получаем IPv4-адреса
                 var ipProperties = adapter.GetIPProperties();
                 var ipv4Addresses = ipProperties.UnicastAddresses
                     .Where(addr => addr.Address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
@@ -29,18 +26,12 @@ namespace RdpMonitorApp
 
                 string ipList = ipv4Addresses.Count > 0 ? string.Join(", ", ipv4Addresses) : "—";
 
-                // Пропускаем loopback для краткости, но можно оставить
-                // if (adapter.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
-
                 Console.WriteLine($"{adapter.Name,-25} {adapter.OperationalStatus,-10} {adapter.NetworkInterfaceType,-15} {adapter.Speed / 1_000_000,-15} {ipList}");
             }
             Console.WriteLine(new string('-', 80));
             Console.WriteLine($"Всего адаптеров: {adapters.Length}\n");
         }
 
-        /// <summary>
-        /// Возвращает список имён адаптеров (по умолчанию только активные)
-        /// </summary>
         public static List<string> GetAdapterNames(bool onlyActive = true)
         {
             var adapters = NetworkInterface.GetAllNetworkInterfaces();
@@ -49,6 +40,25 @@ namespace RdpMonitorApp
                                .Select(a => a.Name)
                                .ToList();
             return adapters.Select(a => a.Name).ToList();
+        }
+
+        /// <summary>
+        /// Возвращает первый IPv4-адрес адаптера по его имени (регистронезависимо).
+        /// Возвращает null, если адаптер не найден или не имеет IPv4-адресов.
+        /// </summary>
+        public static string GetAdapterIpAddress(string adapterName)
+        {
+            if (string.IsNullOrEmpty(adapterName)) return null;
+
+            var adapters = NetworkInterface.GetAllNetworkInterfaces();
+            var adapter = adapters.FirstOrDefault(a => a.Name.Equals(adapterName, StringComparison.OrdinalIgnoreCase));
+            if (adapter == null) return null;
+
+            var ipProperties = adapter.GetIPProperties();
+            var ipv4Address = ipProperties.UnicastAddresses
+                .FirstOrDefault(addr => addr.Address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork);
+
+            return ipv4Address?.Address.ToString();
         }
     }
 }

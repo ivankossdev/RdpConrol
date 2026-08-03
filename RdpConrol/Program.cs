@@ -40,17 +40,38 @@ namespace RdpMonitorApp
                 else
                 {
                     Console.WriteLine($"Отключаемый адаптер: {cfg.NetworkAdapterName}");
+                    string ip = NetworkAdapterHelper.GetAdapterIpAddress(cfg.NetworkAdapterName);
+                    if (ip != null)
+                        Console.WriteLine($"Локальный IP адаптера: {ip}");
+                    else
+                        Console.WriteLine($"⚠️ Не удалось определить IP для адаптера {cfg.NetworkAdapterName}");
                 }
                 Console.WriteLine("При успешном локальном входе сеть будет автоматически восстановлена.");
             }
 
             Console.WriteLine("Локальные попытки входа (IP LOCAL) ТАКЖЕ учитываются для счётчика.");
+            Console.WriteLine("\nУправление: T – показать статистику, Q – выход.\n");
 
             using var monitor = new RdpMonitor(settings);
             monitor.Start();
 
-            Console.WriteLine("\nМониторинг запущен. Нажмите Enter для выхода...");
-            Console.ReadLine();
+            bool running = true;
+            while (running)
+            {
+                if (Console.KeyAvailable)
+                {
+                    var key = Console.ReadKey(true).Key;
+                    if (key == ConsoleKey.T)
+                    {
+                        monitor.PrintStatistics();
+                    }
+                    else if (key == ConsoleKey.Q)
+                    {
+                        running = false;
+                    }
+                }
+                System.Threading.Thread.Sleep(100); // небольшая задержка, чтобы не грузить процессор
+            }
 
             monitor.Stop();
             Console.WriteLine("Завершено.");
