@@ -21,6 +21,9 @@ namespace RdpMonitorApp
 
             Console.WriteLine($"Порог: {cfg.FailThreshold} попыток за {cfg.WindowMinutes} мин.");
             Console.WriteLine($"Белый список: {string.Join(", ", cfg.WhiteList)}");
+            Console.WriteLine($"Действие при срабатывании: {cfg.ActionType}");
+            if (cfg.ActionType.Equals("NetworkDisable", StringComparison.OrdinalIgnoreCase))
+                Console.WriteLine($"Отключаемый адаптер: {(string.IsNullOrEmpty(cfg.NetworkAdapterName) ? "все активные (кроме loopback)" : cfg.NetworkAdapterName)}");
 
             using var monitor = new RdpMonitor(settings);
             monitor.Start();

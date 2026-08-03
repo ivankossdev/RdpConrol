@@ -8,20 +8,32 @@ namespace RdpMonitorApp
     {
         private readonly EventLogWatcher _watcher;
         private readonly FailCounter _failCounter;
+        private readonly string _actionType;
+        private readonly string _networkAdapterName;
         private readonly int _shutdownDelay;
 
         public RdpMonitor(AppSettings settings)
         {
             var cfg = settings.RdpMonitor;
+            _actionType = cfg.ActionType ?? "Shutdown";
+            _networkAdapterName = cfg.NetworkAdapterName ?? "";
             _shutdownDelay = cfg.ShutdownDelaySeconds;
 
             _failCounter = new FailCounter(cfg.FailThreshold, cfg.WindowMinutes, cfg.WhiteList);
             _failCounter.OnThresholdReached += ip =>
             {
                 Console.ForegroundColor = ConsoleColor.Magenta;
-                Console.WriteLine($"\n🚨 ВНИМАНИЕ! Достигнут порог для IP {ip} – ВЫКЛЮЧЕНИЕ СИСТЕМЫ!");
+                Console.WriteLine($"\n🚨 Достигнут порог для IP {ip} – выполняем действие: {_actionType}");
                 Console.ResetColor();
-                ShutdownHelper.Shutdown(_shutdownDelay);
+
+                if (_actionType.Equals("NetworkDisable", StringComparison.OrdinalIgnoreCase))
+                {
+                    ShutdownHelper.DisableNetwork(_networkAdapterName);
+                }
+                else // по умолчанию Shutdown
+                {
+                    ShutdownHelper.Shutdown(_shutdownDelay);
+                }
             };
 
             string query = "*[System[(EventID=4625 or EventID=4624)]]";
