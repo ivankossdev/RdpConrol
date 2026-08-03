@@ -1,0 +1,95 @@
+﻿using System;
+using System.Diagnostics.Eventing.Reader;
+using System.Text.RegularExpressions;
+
+namespace RdpMonitorApp
+{
+    public class RdpMonitor : IDisposable
+    {
+        private readonly EventLogWatcher _watcher;
+        private readonly FailCounter _failCounter;
+        private readonly int _shutdownDelay;
+
+        public RdpMonitor(AppSettings settings)
+        {
+            var cfg = settings.RdpMonitor;
+            _shutdownDelay = cfg.ShutdownDelaySeconds;
+
+            _failCounter = new FailCounter(cfg.FailThreshold, cfg.WindowMinutes, cfg.WhiteList);
+            _failCounter.OnThresholdReached += ip =>
+            {
+                Console.ForegroundColor = ConsoleColor.Magenta;
+                Console.WriteLine($"\n🚨 ВНИМАНИЕ! Достигнут порог для IP {ip} – ВЫКЛЮЧЕНИЕ СИСТЕМЫ!");
+                Console.ResetColor();
+                ShutdownHelper.Shutdown(_shutdownDelay);
+            };
+
+            string query = "*[System[(EventID=4625 or EventID=4624)]]";
+            EventLogQuery eventQuery = new EventLogQuery("Security", PathType.LogName, query);
+            eventQuery.ReverseDirection = false;
+            _watcher = new EventLogWatcher(eventQuery);
+            _watcher.EventRecordWritten += OnEventRecordWritten;
+        }
+
+        public void Start() => _watcher.Enabled = true;
+        public void Stop() => _watcher.Enabled = false;
+
+        private void OnEventRecordWritten(object sender, EventRecordWrittenEventArgs e)
+        {
+            if (e.EventRecord == null) return;
+
+            var record = e.EventRecord;
+            long eventId = record.Id;
+
+            string ip = GetDataFromEvent(record, "IpAddress");
+            string user = GetDataFromEvent(record, "TargetUserName");
+            string logonTypeStr = GetDataFromEvent(record, "LogonType");
+            string workstation = GetDataFromEvent(record, "WorkstationName");
+
+            if (string.IsNullOrEmpty(ip) || ip == "-" || ip == "127.0.0.1" || ip == "::1")
+                ip = "LOCAL";
+
+            if (eventId == 4624) // Успешный вход
+            {
+                if (int.TryParse(logonTypeStr, out int logonType) && logonType == 10)
+                {
+                    LogSuccess(user, ip, workstation);
+                    _failCounter.ResetForIp(ip);
+                }
+            }
+            else if (eventId == 4625) // Неудачный вход
+            {
+                LogFailure(user, ip, workstation);
+                _failCounter.RegisterFail(ip);
+            }
+        }
+
+        private void LogSuccess(string user, string ip, string workstation)
+        {
+            Console.ForegroundColor = ConsoleColor.Green;
+            Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] ✅ УСПЕШНЫЙ ВХОД  | Пользователь: {user,-20} | IP: {ip,-15} | Рабочая станция: {workstation}");
+            Console.ResetColor();
+        }
+
+        private void LogFailure(string user, string ip, string workstation)
+        {
+            Console.ForegroundColor = ConsoleColor.Red;
+            Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] ❌ НЕУДАЧНАЯ ПОПЫТКА | Пользователь: {user,-20} | IP: {ip,-15} | Рабочая станция: {workstation}");
+            Console.ResetColor();
+        }
+
+        private string GetDataFromEvent(EventRecord record, string dataName)
+        {
+            try
+            {
+                string xml = record.ToXml();
+                string pattern = $@"<Data Name\s*=\s*""{dataName}""\s*>(.*?)</Data>";
+                var match = Regex.Match(xml, pattern, RegexOptions.IgnoreCase | RegexOptions.Singleline);
+                return match.Success ? match.Groups[1].Value.Trim() : "-";
+            }
+            catch { return "-"; }
+        }
+
+        public void Dispose() => _watcher?.Dispose();
+    }
+}
