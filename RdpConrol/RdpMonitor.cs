@@ -11,6 +11,7 @@ namespace RdpMonitorApp
         private readonly string _actionType;
         private readonly string _networkAdapterName;
         private readonly int _shutdownDelay;
+        private bool _networkDisabled = false; // флаг, что сеть была отключена
 
         public RdpMonitor(AppSettings settings)
         {
@@ -28,9 +29,16 @@ namespace RdpMonitorApp
 
                 if (_actionType.Equals("NetworkDisable", StringComparison.OrdinalIgnoreCase))
                 {
-                    ShutdownHelper.DisableNetwork(_networkAdapterName);
+                    bool success = ShutdownHelper.DisableNetwork(_networkAdapterName);
+                    if (success)
+                        _networkDisabled = true;
+                    else
+                    {
+                        Console.WriteLine("Не удалось отключить сеть. Возможно, имя адаптера указано неверно.");
+                        Console.WriteLine("Для просмотра доступных адаптеров запустите программу с параметром --list");
+                    }
                 }
-                else // по умолчанию Shutdown
+                else
                 {
                     ShutdownHelper.Shutdown(_shutdownDelay);
                 }
@@ -66,12 +74,24 @@ namespace RdpMonitorApp
                 if (int.TryParse(logonTypeStr, out int logonType) && logonType == 10)
                 {
                     LogSuccess(user, ip, workstation);
+                    // Если сеть была отключена и это локальный вход – включаем сеть обратно
+                    if (_networkDisabled && ip == "LOCAL")
+                    {
+                        Console.ForegroundColor = ConsoleColor.Yellow;
+                        Console.WriteLine($"🔄 Обнаружен локальный успешный вход – восстанавливаем сеть.");
+                        Console.ResetColor();
+                        bool success = ShutdownHelper.EnableNetwork(_networkAdapterName);
+                        if (success)
+                            _networkDisabled = false;
+                    }
+                    // Сбрасываем счётчик для этого IP
                     _failCounter.ResetForIp(ip);
                 }
             }
             else if (eventId == 4625) // Неудачный вход
             {
                 LogFailure(user, ip, workstation);
+                // Регистрируем неудачную попытку (включая LOCAL)
                 _failCounter.RegisterFail(ip);
             }
         }

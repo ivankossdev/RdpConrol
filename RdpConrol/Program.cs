@@ -8,6 +8,12 @@ namespace RdpMonitorApp
     {
         static void Main(string[] args)
         {
+            if (args.Length > 0 && (args[0] == "--list" || args[0] == "-l"))
+            {
+                NetworkAdapterHelper.PrintNetworkAdapters();
+                return;
+            }
+
             Console.Title = "RDP Monitor & Auto-Shutdown";
             Console.ForegroundColor = ConsoleColor.Cyan;
             Console.WriteLine("===================================================");
@@ -22,8 +28,23 @@ namespace RdpMonitorApp
             Console.WriteLine($"Порог: {cfg.FailThreshold} попыток за {cfg.WindowMinutes} мин.");
             Console.WriteLine($"Белый список: {string.Join(", ", cfg.WhiteList)}");
             Console.WriteLine($"Действие при срабатывании: {cfg.ActionType}");
+
             if (cfg.ActionType.Equals("NetworkDisable", StringComparison.OrdinalIgnoreCase))
-                Console.WriteLine($"Отключаемый адаптер: {(string.IsNullOrEmpty(cfg.NetworkAdapterName) ? "все активные (кроме loopback)" : cfg.NetworkAdapterName)}");
+            {
+                if (string.IsNullOrEmpty(cfg.NetworkAdapterName))
+                {
+                    Console.ForegroundColor = ConsoleColor.Yellow;
+                    Console.WriteLine("ВНИМАНИЕ: NetworkAdapterName не указан – будут отключены ВСЕ активные сетевые адаптеры (кроме loopback).");
+                    Console.ResetColor();
+                }
+                else
+                {
+                    Console.WriteLine($"Отключаемый адаптер: {cfg.NetworkAdapterName}");
+                }
+                Console.WriteLine("При успешном локальном входе сеть будет автоматически восстановлена.");
+            }
+
+            Console.WriteLine("Локальные попытки входа (IP LOCAL) ТАКЖЕ учитываются для счётчика.");
 
             using var monitor = new RdpMonitor(settings);
             monitor.Start();
