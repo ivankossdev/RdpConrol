@@ -14,6 +14,7 @@ namespace RdpMonitorApp
         private bool _networkDisabled = false;
         private readonly string _localIpAddress;
         private readonly EventLogger _logger;
+        private bool _firstEvent = true; // для отладки
 
         public RdpMonitor(AppSettings settings, EventLogger logger = null)
         {
@@ -68,6 +69,16 @@ namespace RdpMonitorApp
             var record = e.EventRecord;
             long eventId = record.Id;
 
+            // Отладка: первый раз выводим XML (можно убрать позже)
+            //if (_firstEvent && eventId == 4625)
+            //{
+            //    _firstEvent = false;
+            //    Console.ForegroundColor = ConsoleColor.DarkYellow;
+            //    Console.WriteLine("\n[DEBUG] Первое событие 4625. XML:");
+            //    Console.WriteLine(record.ToXml());
+            //    Console.ResetColor();
+            //}
+
             string ip = GetClientIpFromEvent(record);
             string user = EventLogParser.GetDataFromEvent(record, "TargetUserName");
             string logonTypeStr = EventLogParser.GetDataFromEvent(record, "LogonType");
@@ -78,9 +89,13 @@ namespace RdpMonitorApp
 
             if (eventId == 4624) // Успешный вход
             {
-                if (int.TryParse(logonTypeStr, out int logonType) && logonType == 10)
+                // Убираем фильтр по LogonType, чтобы видеть все успешные RDP-события
+                // (но мы можем проверять, что это не системные службы, например, LogonType=5)
+                // Показываем все, кроме, возможно, LogonType=5 (службы) – на ваше усмотрение
+                // Показываем все успешные входы с IP (не локальные)
+                if (ip != "LOCAL" && !string.IsNullOrEmpty(user) && user != "-")
                 {
-                    LogSuccess(user, ip, workstation);
+                    LogSuccess(user, ip, workstation, logonTypeStr);
                     if (_networkDisabled && ip == "LOCAL")
                     {
                         Console.ForegroundColor = ConsoleColor.Yellow;
@@ -93,10 +108,16 @@ namespace RdpMonitorApp
                     }
                     _failCounter.ResetForIp(ip);
                 }
+                else
+                {
+                    // Локальные входы или системные события – можно логировать отдельно, если нужно
+                    // Например, для отладки:
+                    // Console.WriteLine($"[DEBUG] Пропущено успешное событие (IP={ip}, LogonType={logonTypeStr})");
+                }
             }
             else if (eventId == 4625) // Неудачный вход
             {
-                LogFailure(user, ip, workstation);
+                LogFailure(user, ip, workstation, logonTypeStr);
                 _failCounter.RegisterFail(ip);
             }
         }
@@ -125,20 +146,20 @@ namespace RdpMonitorApp
             return "LOCAL";
         }
 
-        private void LogSuccess(string user, string ip, string workstation)
+        private void LogSuccess(string user, string ip, string workstation, string logonType)
         {
             string localInfo = string.IsNullOrEmpty(_localIpAddress) ? "" : $" → {_localIpAddress}";
-            string message = $"✅ УСПЕШНЫЙ ВХОД | Пользователь: {user,-20} | IP: {ip,-15} | Рабочая станция: {workstation}{localInfo}";
+            string message = $"✅ УСПЕШНЫЙ ВХОД | Пользователь: {user,-20} | IP: {ip,-15} | Рабочая станция: {workstation} | LogonType: {logonType}{localInfo}";
             Console.ForegroundColor = ConsoleColor.Green;
             Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] {message}");
             Console.ResetColor();
             _logger?.Log(message);
         }
 
-        private void LogFailure(string user, string ip, string workstation)
+        private void LogFailure(string user, string ip, string workstation, string logonType)
         {
             string localInfo = string.IsNullOrEmpty(_localIpAddress) ? "" : $" → {_localIpAddress}";
-            string message = $"❌ НЕУДАЧНАЯ ПОПЫТКА | Пользователь: {user,-20} | IP: {ip,-15} | Рабочая станция: {workstation}{localInfo}";
+            string message = $"❌ НЕУДАЧНАЯ ПОПЫТКА | Пользователь: {user,-20} | IP: {ip,-15} | Рабочая станция: {workstation} | LogonType: {logonType}{localInfo}";
             Console.ForegroundColor = ConsoleColor.Red;
             Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] {message}");
             Console.ResetColor();

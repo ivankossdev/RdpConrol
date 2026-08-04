@@ -19,8 +19,9 @@ public static class EventLogParser
             // record.ToXml() возвращает XML-строку события
             var xml = record.ToXml();
             var doc = XDocument.Parse(xml);
+            //Console.WriteLine(doc);
 
-            // Пространство имён в событиях Windows обычно такое:
+            // Пространство имён в событиях Windows
             const string ns = "http://schemas.microsoft.com/win/2004/08/events/event";
             XNamespace nsX = ns;
 
