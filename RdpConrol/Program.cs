@@ -24,6 +24,7 @@ namespace RdpMonitorApp
 
             var settings = LoadSettings();
             var cfg = settings.RdpMonitor;
+            var logCfg = settings.Logging;
 
             Console.WriteLine($"Порог: {cfg.FailThreshold} попыток за {cfg.WindowMinutes} мин.");
             Console.WriteLine($"Белый список: {string.Join(", ", cfg.WhiteList)}");
@@ -50,9 +51,21 @@ namespace RdpMonitorApp
             }
 
             Console.WriteLine("Локальные попытки входа (IP LOCAL) ТАКЖЕ учитываются для счётчика.");
+
+            // Создаём логгер, если включён в настройках
+            EventLogger logger = null;
+            if (logCfg.Enabled)
+            {
+                string logDir = string.IsNullOrEmpty(logCfg.LogDirectory)
+                    ? Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Logs")
+                    : logCfg.LogDirectory;
+                logger = new EventLogger(logDir, logCfg.FilePrefix);
+                Console.WriteLine($"Логирование включено: {Path.Combine(logDir, $"{logCfg.FilePrefix}_YYYY-MM-DD.log")}");
+            }
+
             Console.WriteLine("\nУправление: T – показать статистику, Q – выход.\n");
 
-            using var monitor = new RdpMonitor(settings);
+            using var monitor = new RdpMonitor(settings, logger);
             monitor.Start();
 
             bool running = true;
@@ -70,10 +83,11 @@ namespace RdpMonitorApp
                         running = false;
                     }
                 }
-                System.Threading.Thread.Sleep(100); // небольшая задержка, чтобы не грузить процессор
+                System.Threading.Thread.Sleep(100);
             }
 
             monitor.Stop();
+            logger?.Dispose();
             Console.WriteLine("Завершено.");
         }
 

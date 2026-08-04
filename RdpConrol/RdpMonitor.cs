@@ -1,6 +1,5 @@
 ﻿using System;
 using System.Diagnostics.Eventing.Reader;
-using System.Text.RegularExpressions;
 using System.Net;
 
 namespace RdpMonitorApp
@@ -14,13 +13,15 @@ namespace RdpMonitorApp
         private readonly int _shutdownDelay;
         private bool _networkDisabled = false;
         private readonly string _localIpAddress;
+        private readonly EventLogger _logger;
 
-        public RdpMonitor(AppSettings settings)
+        public RdpMonitor(AppSettings settings, EventLogger logger = null)
         {
             var cfg = settings.RdpMonitor;
             _actionType = cfg.ActionType ?? "Shutdown";
             _networkAdapterName = cfg.NetworkAdapterName ?? "";
             _shutdownDelay = cfg.ShutdownDelaySeconds;
+            _logger = logger;
 
             _localIpAddress = NetworkAdapterHelper.GetAdapterIpAddress(_networkAdapterName);
 
@@ -30,6 +31,7 @@ namespace RdpMonitorApp
                 Console.ForegroundColor = ConsoleColor.Magenta;
                 Console.WriteLine($"\n🚨 Достигнут порог для IP {ip} – выполняем действие: {_actionType}");
                 Console.ResetColor();
+                _logger?.Log($"🚨 ПОРОГ ДОСТИГНУТ для IP {ip} – действие: {_actionType}");
 
                 if (_actionType.Equals("NetworkDisable", StringComparison.OrdinalIgnoreCase))
                 {
@@ -40,6 +42,7 @@ namespace RdpMonitorApp
                     {
                         Console.WriteLine("Не удалось отключить сеть. Возможно, имя адаптера указано неверно.");
                         Console.WriteLine("Для просмотра доступных адаптеров запустите программу с параметром --list");
+                        _logger?.Log("❌ Ошибка отключения сети: адаптер не найден или неверное имя.");
                     }
                 }
                 else
@@ -65,13 +68,11 @@ namespace RdpMonitorApp
             var record = e.EventRecord;
             long eventId = record.Id;
 
-            // Извлекаем IP клиента (теперь должно работать)
             string ip = GetClientIpFromEvent(record);
             string user = EventLogParser.GetDataFromEvent(record, "TargetUserName");
             string logonTypeStr = EventLogParser.GetDataFromEvent(record, "LogonType");
             string workstation = EventLogParser.GetDataFromEvent(record, "WorkstationName");
 
-            // Если ip всё ещё пустой или локальный, помечаем как LOCAL
             if (string.IsNullOrEmpty(ip) || ip == "-" || ip == "127.0.0.1" || ip == "::1" || ip == "LOCAL")
                 ip = "LOCAL";
 
@@ -85,6 +86,7 @@ namespace RdpMonitorApp
                         Console.ForegroundColor = ConsoleColor.Yellow;
                         Console.WriteLine($"🔄 Обнаружен локальный успешный вход – восстанавливаем сеть.");
                         Console.ResetColor();
+                        _logger?.Log($"🔄 Восстановление сети после локального успешного входа (пользователь {user})");
                         bool success = ShutdownHelper.EnableNetwork(_networkAdapterName);
                         if (success)
                             _networkDisabled = false;
@@ -101,12 +103,10 @@ namespace RdpMonitorApp
 
         private string GetClientIpFromEvent(EventRecord record)
         {
-            // Сначала пробуем IpAddress (наиболее вероятно)
             string ip = EventLogParser.GetDataFromEvent(record, "IpAddress");
             if (!string.IsNullOrEmpty(ip) && ip != "-" && ip != "127.0.0.1" && ip != "::1")
                 return ip;
 
-            // Если нет, пробуем другие поля
             string[] fields = { "ClientAddress", "CallerAddress", "RemoteAddress", "SourceAddress" };
             foreach (var field in fields)
             {
@@ -115,10 +115,9 @@ namespace RdpMonitorApp
                 {
                     if (IPAddress.TryParse(value, out _))
                         return value;
-                    return value; // может быть имя компьютера
+                    return value;
                 }
             }
-            // В крайнем случае – WorkstationName
             string ws = EventLogParser.GetDataFromEvent(record, "WorkstationName");
             if (!string.IsNullOrEmpty(ws) && ws != "-")
                 return ws;
@@ -129,17 +128,21 @@ namespace RdpMonitorApp
         private void LogSuccess(string user, string ip, string workstation)
         {
             string localInfo = string.IsNullOrEmpty(_localIpAddress) ? "" : $" → {_localIpAddress}";
+            string message = $"✅ УСПЕШНЫЙ ВХОД | Пользователь: {user,-20} | IP: {ip,-15} | Рабочая станция: {workstation}{localInfo}";
             Console.ForegroundColor = ConsoleColor.Green;
-            Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] ✅ УСПЕШНЫЙ ВХОД  | Пользователь: {user,-20} | IP: {ip,-15} | Рабочая станция: {workstation}{localInfo}");
+            Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] {message}");
             Console.ResetColor();
+            _logger?.Log(message);
         }
 
         private void LogFailure(string user, string ip, string workstation)
         {
             string localInfo = string.IsNullOrEmpty(_localIpAddress) ? "" : $" → {_localIpAddress}";
+            string message = $"❌ НЕУДАЧНАЯ ПОПЫТКА | Пользователь: {user,-20} | IP: {ip,-15} | Рабочая станция: {workstation}{localInfo}";
             Console.ForegroundColor = ConsoleColor.Red;
-            Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] ❌ НЕУДАЧНАЯ ПОПЫТКА | Пользователь: {user,-20} | IP: {ip,-15} | Рабочая станция: {workstation}{localInfo}");
+            Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] {message}");
             Console.ResetColor();
+            _logger?.Log(message);
         }
 
         public void PrintStatistics()
