@@ -45,7 +45,7 @@ RDP Monitor & Auto-Shutdown
     Запустите RdpMonitor.exe от имени администратора.
 
 Конфигурация (appsettings.json)
-json
+```json
 
 {
   "RdpMonitor": {
@@ -62,6 +62,7 @@ json
     "FilePrefix": "RdpMonitor"
   }
 }
+```
 
 Параметр	Описание
 WhiteList	IP-адреса, исключённые из подсчёта неудач.
