@@ -96,7 +96,8 @@ namespace RdpMonitorApp
                 if (ip != "LOCAL" && !string.IsNullOrEmpty(user) && user != "-")
                 {
                     LogSuccess(user, ip, workstation, logonTypeStr);
-                    if (_networkDisabled && ip == "LOCAL")
+
+                    if (_networkDisabled)
                     {
                         Console.ForegroundColor = ConsoleColor.Yellow;
                         Console.WriteLine($"🔄 Обнаружен локальный успешный вход – восстанавливаем сеть.");
