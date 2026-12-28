@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Linq;
@@ -343,9 +344,7 @@ namespace RdpMonitorApp
         {
             if (settings.Logging.Enabled)
             {
-                string logDir = string.IsNullOrWhiteSpace(settings.Logging.LogDirectory)
-                    ? EventLogger.DefaultLogDirectory
-                    : settings.Logging.LogDirectory;
+                string logDir = ResolveLogDirectory(settings);
                 _logger = new EventLogger(logDir, settings.Logging.FilePrefix);
                 Console.WriteLine($"Логирование включено: {Path.Combine(logDir, $"{settings.Logging.FilePrefix}_YYYY-MM-DD.log")}");
             }
@@ -447,6 +446,11 @@ namespace RdpMonitorApp
             }
         }
 
+        private static string ResolveLogDirectory(AppSettings settings)
+            => string.IsNullOrWhiteSpace(settings.Logging.LogDirectory)
+                ? EventLogger.DefaultLogDirectory
+                : settings.Logging.LogDirectory;
+
         private static string SettingsFilePath
             => Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "appsettings.json");
 
@@ -476,8 +480,8 @@ namespace RdpMonitorApp
         {
             _trayMenu = new ContextMenuStrip();
 
-            var showLogItem = new ToolStripMenuItem("Показать лог");
-            showLogItem.Click += (_, _) => ShowLogFromTray();
+            var openLogsItem = new ToolStripMenuItem("Открыть папку с логами");
+            openLogsItem.Click += (_, _) => OpenLogFolderFromTray();
 
             var showAdaptersItem = new ToolStripMenuItem("Показать адаптеры");
             showAdaptersItem.Click += (_, _) => ShowAdaptersFromTray();
@@ -488,7 +492,7 @@ namespace RdpMonitorApp
             var exitItem = new ToolStripMenuItem("Выйти из программы");
             exitItem.Click += (_, _) => ExitApplication();
 
-            _trayMenu.Items.Add(showLogItem);
+            _trayMenu.Items.Add(openLogsItem);
             _trayMenu.Items.Add(showAdaptersItem);
             _trayMenu.Items.Add(settingsItem);
             _trayMenu.Items.Add(new ToolStripSeparator());
@@ -539,6 +543,31 @@ namespace RdpMonitorApp
             _logBox.SelectionStart = _logBox.TextLength;
             _logBox.ScrollToCaret();
             _logBox.Focus();
+        }
+
+        private void OpenLogFolderFromTray()
+        {
+            string logDir = _settings != null
+                ? ResolveLogDirectory(_settings)
+                : EventLogger.DefaultLogDirectory;
+
+            try
+            {
+                Directory.CreateDirectory(logDir);
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = logDir,
+                    UseShellExecute = true
+                });
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(
+                    $"Не удалось открыть папку с логами: {ex.Message}\n{logDir}",
+                    "RDP Monitor",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Error);
+            }
         }
 
         private void ShowAdaptersFromTray()
