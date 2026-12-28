@@ -1,26 +1,44 @@
-﻿using System;
+using System;
 using System.IO;
-using System.Threading;
 
 namespace RdpMonitorApp
 {
     /// <summary>
-    /// Простой потокобезопасный логгер для записи событий в файл с ротацией по дням.
+    /// Потокобезопасный логгер для записи событий в файл с ротацией по дням.
+    /// Ошибки файловой системы не должны ронять мониторинг: они выводятся в консоль.
     /// </summary>
     public class EventLogger : IDisposable
     {
         private readonly string _logDirectory;
         private readonly string _filePrefix;
-        private readonly object _lock = new object();
-        private StreamWriter _writer;
-        private string _currentLogDate; // в формате "yyyy-MM-dd"
+        private readonly object _lock = new();
+        private StreamWriter? _writer;
+        private string? _currentLogDate;
+        private bool _disposed;
 
-        public EventLogger(string logDirectory = null, string filePrefix = "RdpMonitor")
+        public static string DefaultLogDirectory =>
+            Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+                "RdpConrol",
+                "Logs");
+
+        public EventLogger(string? logDirectory = null, string filePrefix = "RdpMonitor")
         {
-            _logDirectory = logDirectory ?? Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Logs");
-            _filePrefix = filePrefix;
-            Directory.CreateDirectory(_logDirectory);
-            OpenLogFileForToday();
+            _logDirectory = string.IsNullOrWhiteSpace(logDirectory) ? DefaultLogDirectory : logDirectory;
+            _filePrefix = string.IsNullOrWhiteSpace(filePrefix) ? "RdpMonitor" : filePrefix;
+
+            try
+            {
+                Directory.CreateDirectory(_logDirectory);
+                lock (_lock)
+                {
+                    OpenLogFileForToday();
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"Файловое логирование недоступно ({_logDirectory}): {ex.Message}");
+            }
         }
 
         private void OpenLogFileForToday()
@@ -29,38 +47,43 @@ namespace RdpMonitorApp
             if (_currentLogDate == today && _writer != null)
                 return;
 
-            lock (_lock)
+            try
             {
-                // Закрываем старый writer, если есть
                 _writer?.Flush();
                 _writer?.Dispose();
+                _writer = null;
 
                 string logFilePath = Path.Combine(_logDirectory, $"{_filePrefix}_{today}.log");
-                _writer = new StreamWriter(logFilePath, append: true);
+                var stream = new FileStream(logFilePath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite);
+                _writer = new StreamWriter(stream) { AutoFlush = true };
                 _currentLogDate = today;
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"Ошибка открытия файла лога: {ex.Message}");
             }
         }
 
         public void Log(string message)
         {
-            // Проверяем, не наступил ли новый день
-            string today = DateTime.Now.ToString("yyyy-MM-dd");
-            if (_currentLogDate != today)
-                OpenLogFileForToday();
-
             string timestamp = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
             string fullMessage = $"[{timestamp}] {message}";
+            string today = DateTime.Now.ToString("yyyy-MM-dd");
 
             lock (_lock)
             {
+                if (_disposed)
+                    return;
+
                 try
                 {
-                    _writer.WriteLine(fullMessage);
-                    _writer.Flush(); // сразу пишем на диск, чтобы не потерять при сбое
+                    if (_currentLogDate != today || _writer == null)
+                        OpenLogFileForToday();
+
+                    _writer?.WriteLine(fullMessage);
                 }
                 catch (Exception ex)
                 {
-                    // Если запись не удалась, выводим ошибку в консоль (или можно игнорировать)
                     Console.WriteLine($"Ошибка записи лога: {ex.Message}");
                 }
             }
@@ -70,9 +93,19 @@ namespace RdpMonitorApp
         {
             lock (_lock)
             {
-                _writer?.Flush();
-                _writer?.Dispose();
-                _writer = null;
+                if (_disposed)
+                    return;
+
+                _disposed = true;
+                try
+                {
+                    _writer?.Flush();
+                    _writer?.Dispose();
+                }
+                finally
+                {
+                    _writer = null;
+                }
             }
         }
     }

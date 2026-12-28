@@ -1,3 +1,5 @@
 .vs/
-RdpConrol/bin/
-RdpConrol/obj/
+**/bin/
+**/obj/
+TestResults/
+*.user

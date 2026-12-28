@@ -1,6 +1,4 @@
-﻿using System;
-using System.Collections.Generic;
-using System.Linq;
+using System;
 
 namespace RdpMonitorApp
 {
@@ -10,22 +8,36 @@ namespace RdpMonitorApp
         private readonly Dictionary<string, List<DateTime>> _attempts = new(StringComparer.OrdinalIgnoreCase);
         private readonly int _threshold;
         private readonly TimeSpan _window;
-        private readonly HashSet<string> _whiteList;
+        private readonly string[] _whiteList;
+        private DateTime _lastGlobalPrune = DateTime.UtcNow;
 
-        public event Action<string>? OnThresholdReached;
-
-        public FailCounter(int threshold, int windowMinutes, IEnumerable<string> whiteList)
+        public FailCounter(int threshold, int windowMinutes, IEnumerable<string>? whiteList)
         {
+            if (threshold < 1)
+                throw new ArgumentOutOfRangeException(nameof(threshold), "Порог должен быть больше 0.");
+            if (windowMinutes < 1)
+                throw new ArgumentOutOfRangeException(nameof(windowMinutes), "Окно должно быть больше 0 минут.");
+
             _threshold = threshold;
             _window = TimeSpan.FromMinutes(windowMinutes);
-            _whiteList = new HashSet<string>(whiteList, StringComparer.OrdinalIgnoreCase);
+            _whiteList = (whiteList ?? Enumerable.Empty<string>())
+                .Where(s => !string.IsNullOrWhiteSpace(s))
+                .Select(s => s.Trim())
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToArray();
         }
 
+        /// <summary>
+        /// Регистрирует неудачную попытку. Возвращает true, если достигнут порог.
+        /// Очистка счётчика и выполнение защитного действия — обязанность вызывающего кода,
+        /// чтобы не удерживать внутреннюю блокировку во время долгих операций.
+        /// </summary>
         public bool RegisterFail(string ip)
         {
-            if (_whiteList.Contains(ip))
+            if (IsWhiteListed(ip))
                 return false;
 
+            var now = DateTime.UtcNow;
             lock (_lock)
             {
                 if (!_attempts.TryGetValue(ip, out var list))
@@ -34,15 +46,17 @@ namespace RdpMonitorApp
                     _attempts[ip] = list;
                 }
 
-                list.Add(DateTime.UtcNow);
-                list.RemoveAll(t => DateTime.UtcNow - t > _window);
+                list.Add(now);
+                list.RemoveAll(t => now - t > _window);
+
+                PruneStaleEntries(now);
 
                 if (list.Count >= _threshold)
                 {
-                    OnThresholdReached?.Invoke(ip);
-                    list.Clear();
+                    _attempts.Remove(ip);
                     return true;
                 }
+
                 return false;
             }
         }
@@ -51,30 +65,59 @@ namespace RdpMonitorApp
         {
             lock (_lock)
             {
-                if (_attempts.ContainsKey(ip))
-                    _attempts.Remove(ip);
+                _attempts.Remove(ip);
             }
         }
 
-        // Возвращает копию данных для статистики: IP, кол-во попыток, время последней попытки (локальное)
+        /// <summary>
+        /// Возвращает копию данных для статистики: IP, кол-во попыток в текущем окне
+        /// и время последней попытки (локальное).
+        /// </summary>
         public Dictionary<string, (int Count, DateTime LastAttempt)> GetStatistics()
         {
+            var now = DateTime.UtcNow;
             lock (_lock)
             {
                 var result = new Dictionary<string, (int, DateTime)>(StringComparer.OrdinalIgnoreCase);
                 foreach (var kvp in _attempts)
                 {
-                    if (kvp.Value.Count > 0)
-                    {
-                        var last = kvp.Value.OrderByDescending(t => t).FirstOrDefault();
-                        result[kvp.Key] = (kvp.Value.Count, last.ToLocalTime());
-                    }
+                    var recent = kvp.Value.Where(t => now - t <= _window).ToList();
+                    if (recent.Count == 0)
+                        continue;
+
+                    result[kvp.Key] = (recent.Count, recent.Max().ToLocalTime());
                 }
+
                 return result;
             }
         }
 
-        // Проверка, есть ли IP в белом списке
-        public bool IsWhiteListed(string ip) => _whiteList.Contains(ip);
+        public bool IsWhiteListed(string ip)
+        {
+            foreach (string pattern in _whiteList)
+            {
+                if (IpMatcher.IsMatch(ip, pattern))
+                    return true;
+            }
+
+            return false;
+        }
+
+        private void PruneStaleEntries(DateTime now)
+        {
+            // Убираем записи по «давно молчащим» IP, чтобы словарь не рос бесконечно.
+            if (_attempts.Count <= 1000 && now - _lastGlobalPrune <= _window)
+                return;
+
+            foreach (string key in _attempts.Keys.ToList())
+            {
+                var list = _attempts[key];
+                list.RemoveAll(t => now - t > _window);
+                if (list.Count == 0)
+                    _attempts.Remove(key);
+            }
+
+            _lastGlobalPrune = now;
+        }
     }
 }
