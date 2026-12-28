@@ -124,7 +124,10 @@ namespace RdpMonitorApp
 
                 if (eventId == 4624)
                 {
-                    HandleSuccess(user, ip, workstation, logonType);
+                    if (_successLogonTypes.Contains(logonType))
+                        HandleSuccess(user, ip, workstation, logonType);
+                    else if (logonType == 3)
+                        HandleNetworkSuccess(user, ip, workstation, logonType);
                 }
                 else
                 {
@@ -195,6 +198,26 @@ namespace RdpMonitorApp
 
             if (alert != null)
                 RaiseAlert(alert);
+        }
+
+        /// <summary>
+        /// Успешный сетевой вход (LogonType 3, например SMB) не считается обычным
+        /// успешным RDP-входом, но после серии неудач с того же IP заслуживает предупреждения.
+        /// </summary>
+        private void HandleNetworkSuccess(string user, string ip, string workstation, int logonType)
+        {
+            int recentFailures = _failCounter.GetRecentFailureCount(ip);
+            if (recentFailures < _failCounter.Threshold)
+                return;
+
+            string message =
+                $"⚠️ Успешный сетевой вход (LogonType {logonType}) с IP {ip} " +
+                $"(пользователь {user}, рабочая станция {workstation}) после серии неудачных попыток " +
+                $"(не менее {recentFailures} за последние {_successAlertWindowMinutes} мин.). Возможен подбор пароля.";
+            Console.WriteLine(message);
+            _logger?.Log(message);
+            _failCounter.ResetForIp(ip);
+            RaiseAlert(message);
         }
 
         private void HandleFailure(

@@ -37,6 +37,7 @@ namespace RdpMonitorApp
         private bool _closing;
         private bool _exitRequested;
         private bool _trayHintShown;
+        private string? _firewallWarning;
 
         public MainForm()
         {
@@ -289,6 +290,7 @@ namespace RdpMonitorApp
                 UpdateBlockedIps();
 
                 StartMonitoring(settings);
+                RefreshFirewallHealth(showBalloon: true, logHealthy: true);
                 _statsTimer.Start();
                 _blockTimer.Start();
                 UpdateStatistics();
@@ -411,6 +413,7 @@ namespace RdpMonitorApp
                 SaveSettingsFile(configPath, newSettings);
                 StopMonitoring();
                 StartMonitoring(newSettings);
+                RefreshFirewallHealth(showBalloon: true, logHealthy: true);
                 Console.WriteLine("✅ Настройки сохранены и применены.");
                 UpdateStatistics();
             }
@@ -540,6 +543,7 @@ namespace RdpMonitorApp
         private void ShowLogFromTray()
         {
             RestoreFromTray();
+            RefreshFirewallHealth(showBalloon: false, logHealthy: false);
             _logBox.SelectionStart = _logBox.TextLength;
             _logBox.ScrollToCaret();
             _logBox.Focus();
@@ -803,7 +807,49 @@ namespace RdpMonitorApp
                 details = cfg.ActionType;
             }
 
-            return $"Мониторинг запущен  |  Действие: {cfg.ActionType} — {details}";
+            string status = $"Мониторинг запущен  |  Действие: {cfg.ActionType} — {details}";
+            if (!string.IsNullOrEmpty(_firewallWarning))
+                status += $"  |  ⚠️ {_firewallWarning}";
+            return status;
+        }
+
+        private void RefreshFirewallHealth(bool showBalloon, bool logHealthy)
+        {
+            if (_firewallBlocker == null || _settings == null)
+                return;
+
+            if (!AppSettings.TryParseActionType(_settings.RdpMonitor.ActionType, out RdpActionType action) ||
+                action != RdpActionType.FirewallBlock)
+            {
+                _firewallWarning = null;
+                return;
+            }
+
+            var health = _firewallBlocker.GetFirewallHealth();
+            if (health.IsEffective)
+            {
+                bool hadWarning = _firewallWarning != null;
+                _firewallWarning = null;
+                if (logHealthy || hadWarning)
+                {
+                    string message = $"Windows Firewall активен и применяет локальные правила ({health.Summary}).";
+                    Console.WriteLine(message);
+                    _logger?.Log(message);
+                }
+
+                return;
+            }
+
+            bool wasWarning = _firewallWarning != null;
+            _firewallWarning = "Windows Firewall не применяет правила — подробности в журнале";
+            if (!wasWarning || showBalloon)
+            {
+                string message = $"⚠️ Windows Firewall не применяет локальные правила: {health.Summary}";
+                Console.WriteLine(message);
+                _logger?.Log(message);
+                if (showBalloon)
+                    OnMonitorAlert(message);
+            }
         }
 
         private static void PrintStartupInfo(AppSettings settings)

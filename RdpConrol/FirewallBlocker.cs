@@ -10,6 +10,13 @@ namespace RdpMonitorApp
         public DateTime BlockedUntilUtc { get; set; }
     }
 
+    public sealed class FirewallHealth
+    {
+        public bool IsEffective { get; init; }
+        public string Summary { get; init; } = "";
+        public IReadOnlyList<string> Problems { get; init; } = Array.Empty<string>();
+    }
+
     /// <summary>
     /// Временные блокировки IP через Windows Firewall (New-NetFirewallRule).
     /// Список активных блокировок сохраняется в JSON, чтобы пережить перезапуск приложения.
@@ -24,6 +31,7 @@ namespace RdpMonitorApp
         private const string RuleNameVariable = "RDP_CONROL_FIREWALL_RULE";
         private const int PowerShellTimeoutMs = 15_000;
         private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
+        private static readonly JsonSerializerOptions HealthJsonOptions = new() { PropertyNameCaseInsensitive = true };
 
         private readonly object _lock = new();
         private readonly string _stateFile;
@@ -59,6 +67,91 @@ namespace RdpMonitorApp
             }
         }
 
+        public FirewallHealth GetFirewallHealth()
+        {
+            const string script = """
+                $ErrorActionPreference = 'Stop'
+                $service = (Get-Service -Name MpsSvc).Status.ToString()
+                $profiles = @(Get-NetFirewallProfile | ForEach-Object {
+                    "$($_.Name)|$($_.Enabled)|$($_.AllowLocalFirewallRules)"
+                })
+                $connections = @()
+                try {
+                    $connections = @(Get-NetConnectionProfile -ErrorAction Stop | ForEach-Object {
+                        $_.NetworkCategory.ToString()
+                    })
+                } catch {
+                    $connections = @()
+                }
+                [pscustomobject]@{
+                    Service = $service
+                    Connections = ($connections -join ',')
+                    Profiles = ($profiles -join ';')
+                } | ConvertTo-Json -Compress
+                """;
+
+            if (!PowerShellRunner.TryRun(script, out string output, out string error, 10_000))
+                return FailedHealth($"не удалось проверить состояние Windows Firewall: {error}");
+
+            try
+            {
+                var dto = JsonSerializer.Deserialize<FirewallHealthDto>(output, HealthJsonOptions);
+                if (dto == null)
+                    return FailedHealth("пустой ответ при проверке Windows Firewall");
+
+                var profiles = ParseProfiles(dto.Profiles);
+                if (profiles.Count == 0)
+                    return FailedHealth("не удалось получить профили Windows Firewall");
+
+                var activeNames = GetRelevantProfileNames(dto.Connections, profiles.Keys);
+                var problems = new List<string>();
+
+                if (!string.Equals(dto.Service, "Running", StringComparison.OrdinalIgnoreCase))
+                    problems.Add($"служба Windows Firewall (MpsSvc) не запущена (состояние: {dto.Service ?? "неизвестно"})");
+
+                foreach (string name in activeNames)
+                {
+                    if (!profiles.TryGetValue(name, out var state))
+                    {
+                        problems.Add($"профиль Windows Firewall «{name}» не найден");
+                        continue;
+                    }
+
+                    if (!state.Enabled)
+                        problems.Add($"профиль Windows Firewall «{name}» выключен");
+                    if (state.AllowLocalFirewallRules == false)
+                        problems.Add($"профиль Windows Firewall «{name}» запрещает локальные правила (AllowLocalFirewallRules=False)");
+                }
+
+                if (problems.Count == 0)
+                {
+                    return new FirewallHealth
+                    {
+                        IsEffective = true,
+                        Summary = $"Windows Firewall активен (профили: {string.Join(", ", activeNames)})"
+                    };
+                }
+
+                return new FirewallHealth
+                {
+                    IsEffective = false,
+                    Summary = string.Join("; ", problems),
+                    Problems = problems
+                };
+            }
+            catch (Exception ex)
+            {
+                return FailedHealth($"ошибка разбора состояния Windows Firewall: {ex.Message}");
+            }
+        }
+
+        private static FirewallHealth FailedHealth(string summary) => new()
+        {
+            IsEffective = false,
+            Summary = summary,
+            Problems = new[] { summary }
+        };
+
         public bool BlockIp(string ip, TimeSpan duration, out string error)
         {
             error = "";
@@ -77,10 +170,12 @@ namespace RdpMonitorApp
 
             string ruleName;
             DateTime newUntil;
+            bool existed;
             lock (_lock)
             {
                 var now = DateTime.UtcNow;
                 var existing = _blocks.FirstOrDefault(b => b.Ip.Equals(normalized, StringComparison.OrdinalIgnoreCase));
+                existed = existing != null;
                 if (existing == null && _blocks.Count(b => b.BlockedUntilUtc > now) >= MaxActiveBlocks)
                 {
                     error = $"Достигнут лимит активных блокировок IP ({MaxActiveBlocks}). " +
@@ -94,8 +189,20 @@ namespace RdpMonitorApp
                     newUntil = existing.BlockedUntilUtc;
             }
 
-            if (!EnsureRule(normalized, ruleName, out error))
+            var health = GetFirewallHealth();
+            if (!health.IsEffective)
+            {
+                error = $"Windows Firewall не применяет локальные правила: {health.Summary}";
                 return false;
+            }
+
+            // Для уже активной блокировки не удаляем и не пересоздаём правило:
+            // достаточно продлить срок. Правило пересоздаётся только если оно пропало или повреждено.
+            if (!existed || !IsRuleValid(normalized, ruleName))
+            {
+                if (!EnsureRule(normalized, ruleName, out error))
+                    return false;
+            }
 
             lock (_lock)
             {
@@ -285,6 +392,14 @@ namespace RdpMonitorApp
                 New-NetFirewallRule -Name $name -DisplayName "RdpConrol Block $ip" `
                     -Description "Temporary block created by RdpConrol" `
                     -Direction Inbound -Action Block -RemoteAddress $ip -Profile Any -Enabled True | Out-Null
+                $rule = Get-NetFirewallRule -Name $name -ErrorAction Stop
+                if (-not $rule.Enabled -or [string]$rule.Action -ne 'Block' -or [string]$rule.Direction -ne 'Inbound') {
+                    throw "Созданное правило Windows Firewall неактивно или имеет неверные параметры."
+                }
+                $remote = @($rule | Get-NetFirewallAddressFilter | Select-Object -ExpandProperty RemoteAddress)
+                if ($remote -notcontains $ip) {
+                    throw "Созданное правило Windows Firewall не содержит удалённый адрес $ip."
+                }
                 exit 0
                 """;
 
@@ -303,6 +418,29 @@ namespace RdpMonitorApp
 
             error = "";
             return true;
+        }
+
+        private static bool IsRuleValid(string ip, string ruleName)
+        {
+            const string script = """
+                $ErrorActionPreference = 'Stop'
+                $name = $env:RDP_CONROL_FIREWALL_RULE
+                $ip = $env:RDP_CONROL_BLOCK_IP
+                $rule = Get-NetFirewallRule -Name $name -ErrorAction SilentlyContinue
+                if ($null -eq $rule) { exit 2 }
+                if (-not $rule.Enabled -or [string]$rule.Action -ne 'Block' -or [string]$rule.Direction -ne 'Inbound') { exit 3 }
+                $remote = @($rule | Get-NetFirewallAddressFilter | Select-Object -ExpandProperty RemoteAddress)
+                if ($remote -notcontains $ip) { exit 4 }
+                exit 0
+                """;
+
+            var environment = new Dictionary<string, string>
+            {
+                [BlockIpVariable] = ip,
+                [RuleNameVariable] = ruleName
+            };
+
+            return PowerShellRunner.TryRunWithEnvironment(script, environment, out _, out _, PowerShellTimeoutMs);
         }
 
         private static bool RemoveRule(string ruleName, out string error)
@@ -331,6 +469,63 @@ namespace RdpMonitorApp
 
             error = "";
             return true;
+        }
+
+        private static Dictionary<string, FirewallProfileState> ParseProfiles(string? raw)
+        {
+            var result = new Dictionary<string, FirewallProfileState>(StringComparer.OrdinalIgnoreCase);
+            if (string.IsNullOrWhiteSpace(raw))
+                return result;
+
+            foreach (string entry in raw.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                string[] parts = entry.Split('|');
+                if (parts.Length < 2)
+                    continue;
+
+                string name = parts[0].Trim();
+                if (name.Length == 0)
+                    continue;
+
+                bool enabled = bool.TryParse(parts[1].Trim(), out bool parsedEnabled) && parsedEnabled;
+                bool? allowLocal = null;
+                if (parts.Length >= 3 && bool.TryParse(parts[2].Trim(), out bool parsedAllowLocal))
+                    allowLocal = parsedAllowLocal;
+
+                result[name] = new FirewallProfileState
+                {
+                    Enabled = enabled,
+                    AllowLocalFirewallRules = allowLocal
+                };
+            }
+
+            return result;
+        }
+
+        private static List<string> GetRelevantProfileNames(string? connections, IEnumerable<string> allProfileNames)
+        {
+            var names = new List<string>();
+            if (!string.IsNullOrWhiteSpace(connections))
+            {
+                foreach (string rawCategory in connections.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                {
+                    string? mapped = rawCategory.ToLowerInvariant() switch
+                    {
+                        "domainauthenticated" => "Domain",
+                        "private" => "Private",
+                        "public" => "Public",
+                        _ => null
+                    };
+
+                    if (mapped != null && !names.Contains(mapped, StringComparer.OrdinalIgnoreCase))
+                        names.Add(mapped);
+                }
+            }
+
+            if (names.Count == 0)
+                names.AddRange(allProfileNames);
+
+            return names;
         }
 
         private void LoadState()
@@ -402,6 +597,19 @@ namespace RdpMonitorApp
             {
                 Console.WriteLine($"Ошибка обработчика изменения блокировок: {ex.Message}");
             }
+        }
+
+        private sealed class FirewallHealthDto
+        {
+            public string? Service { get; set; }
+            public string? Connections { get; set; }
+            public string? Profiles { get; set; }
+        }
+
+        private sealed class FirewallProfileState
+        {
+            public bool Enabled { get; init; }
+            public bool? AllowLocalFirewallRules { get; init; }
         }
     }
 }
