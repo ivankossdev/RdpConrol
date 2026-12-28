@@ -2,6 +2,7 @@ using System;
 using System.Drawing;
 using System.IO;
 using System.Linq;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Windows.Forms;
 using Timer = System.Windows.Forms.Timer;
@@ -30,6 +31,8 @@ namespace RdpMonitorApp
         private NotifyIcon? _notifyIcon;
         private ContextMenuStrip? _trayMenu;
         private bool _closing;
+        private bool _exitRequested;
+        private bool _trayHintShown;
 
         public MainForm()
         {
@@ -255,8 +258,8 @@ namespace RdpMonitorApp
                 Padding = new Padding(0, 8, 0, 0)
             };
 
-            var exitButton = new Button { Text = "Выход", AutoSize = true, MinimumSize = new Size(100, 30) };
-            exitButton.Click += (_, _) => Close();
+            var exitButton = new Button { Text = "Выйти из программы", AutoSize = true, MinimumSize = new Size(160, 30) };
+            exitButton.Click += (_, _) => ExitApplication();
 
             var clearButton = new Button { Text = "Очистить журнал", AutoSize = true, MinimumSize = new Size(140, 30) };
             clearButton.Click += (_, _) =>
@@ -266,11 +269,7 @@ namespace RdpMonitorApp
             };
 
             var adaptersButton = new Button { Text = "Показать адаптеры", AutoSize = true, MinimumSize = new Size(150, 30) };
-            adaptersButton.Click += (_, _) =>
-            {
-                using var form = new AdaptersForm(_settings?.RdpMonitor.NetworkAdapterName);
-                form.ShowDialog(this);
-            };
+            adaptersButton.Click += (_, _) => ShowAdaptersDialog();
 
             buttonPanel.Controls.Add(exitButton);
             buttonPanel.Controls.Add(clearButton);
@@ -310,20 +309,10 @@ namespace RdpMonitorApp
                 InitializeTrayIcon();
 
                 var settings = LoadSettings(out string? notice);
-                _settings = settings;
                 if (!string.IsNullOrEmpty(notice))
                     Console.WriteLine(notice);
 
                 PrintStartupInfo(settings);
-
-                if (settings.Logging.Enabled)
-                {
-                    string logDir = string.IsNullOrWhiteSpace(settings.Logging.LogDirectory)
-                        ? EventLogger.DefaultLogDirectory
-                        : settings.Logging.LogDirectory;
-                    _logger = new EventLogger(logDir, settings.Logging.FilePrefix);
-                    Console.WriteLine($"Логирование включено: {Path.Combine(logDir, $"{settings.Logging.FilePrefix}_YYYY-MM-DD.log")}");
-                }
 
                 _firewallBlocker = new FirewallBlocker();
                 _firewallBlocker.BlocksChanged += FirewallBlocker_BlocksChanged;
@@ -331,9 +320,7 @@ namespace RdpMonitorApp
                     Console.WriteLine($"Предупреждение: не удалось очистить/восстановить правила Windows Firewall: {cleanupError}");
                 UpdateBlockedIps();
 
-                _monitor = new RdpMonitor(settings, _logger, _firewallBlocker);
-                _monitor.AlertRaised += OnMonitorAlert;
-                _monitor.Start();
+                StartMonitoring(settings);
                 _statsTimer.Start();
                 _blockTimer.Start();
                 UpdateStatistics();
@@ -346,12 +333,20 @@ namespace RdpMonitorApp
                 FlushLog();
                 _statusLabel.Text = "Мониторинг не запущен";
                 MessageBox.Show(this, message, "RDP Monitor", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                _exitRequested = true;
                 BeginInvoke(new Action(Close));
             }
         }
 
         private void MainForm_FormClosing(object? sender, FormClosingEventArgs e)
         {
+            if (!_exitRequested && e.CloseReason == CloseReason.UserClosing)
+            {
+                e.Cancel = true;
+                HideToTray();
+                return;
+            }
+
             if (_closing)
                 return;
 
@@ -361,24 +356,10 @@ namespace RdpMonitorApp
             _blockTimer.Stop();
             FlushLog();
 
-            if (_monitor != null)
-                _monitor.AlertRaised -= OnMonitorAlert;
             if (_firewallBlocker != null)
                 _firewallBlocker.BlocksChanged -= FirewallBlocker_BlocksChanged;
 
-            try
-            {
-                _monitor?.Stop();
-            }
-            catch (Exception ex)
-            {
-                Console.Error.WriteLine($"Ошибка остановки монитора: {ex.Message}");
-            }
-
-            _monitor?.Dispose();
-            _monitor = null;
-            _logger?.Dispose();
-            _logger = null;
+            StopMonitoring();
 
             if (_notifyIcon != null)
             {
@@ -389,6 +370,127 @@ namespace RdpMonitorApp
 
             _trayMenu?.Dispose();
             _trayMenu = null;
+        }
+
+        private void StartMonitoring(AppSettings settings)
+        {
+            if (settings.Logging.Enabled)
+            {
+                string logDir = string.IsNullOrWhiteSpace(settings.Logging.LogDirectory)
+                    ? EventLogger.DefaultLogDirectory
+                    : settings.Logging.LogDirectory;
+                _logger = new EventLogger(logDir, settings.Logging.FilePrefix);
+                Console.WriteLine($"Логирование включено: {Path.Combine(logDir, $"{settings.Logging.FilePrefix}_YYYY-MM-DD.log")}");
+            }
+
+            var monitor = new RdpMonitor(settings, _logger, _firewallBlocker);
+            monitor.AlertRaised += OnMonitorAlert;
+            try
+            {
+                monitor.Start();
+            }
+            catch
+            {
+                monitor.AlertRaised -= OnMonitorAlert;
+                monitor.Dispose();
+                _logger?.Dispose();
+                _logger = null;
+                throw;
+            }
+
+            _monitor = monitor;
+            _settings = settings;
+        }
+
+        private void StopMonitoring()
+        {
+            if (_monitor != null)
+            {
+                _monitor.AlertRaised -= OnMonitorAlert;
+                try
+                {
+                    _monitor.Stop();
+                }
+                catch (Exception ex)
+                {
+                    Console.Error.WriteLine($"Ошибка остановки монитора: {ex.Message}");
+                }
+
+                _monitor.Dispose();
+                _monitor = null;
+            }
+
+            _logger?.Dispose();
+            _logger = null;
+        }
+
+        private void ApplyNewSettings(AppSettings newSettings)
+        {
+            var oldSettings = _settings;
+            string configPath = SettingsFilePath;
+            string? oldJson;
+            try
+            {
+                oldJson = File.Exists(configPath) ? File.ReadAllText(configPath) : null;
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, $"Не удалось прочитать файл настроек: {ex.Message}", "RDP Monitor",
+                    MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+
+            try
+            {
+                SaveSettingsFile(configPath, newSettings);
+                StopMonitoring();
+                StartMonitoring(newSettings);
+                Console.WriteLine("✅ Настройки сохранены и применены.");
+                UpdateStatistics();
+            }
+            catch (Exception ex)
+            {
+                try
+                {
+                    if (oldJson != null)
+                        File.WriteAllText(configPath, oldJson);
+                    else if (File.Exists(configPath))
+                        File.Delete(configPath);
+                }
+                catch (Exception)
+                {
+                    // Не удалось откатить файл настроек — покажем основную ошибку ниже.
+                }
+
+                if (oldSettings != null)
+                {
+                    try
+                    {
+                        StopMonitoring();
+                        StartMonitoring(oldSettings);
+                    }
+                    catch (Exception)
+                    {
+                        // Старые настройки тоже не применились — сообщим об этом пользователю.
+                    }
+                }
+
+                MessageBox.Show(this, $"Не удалось применить настройки: {ex.Message}", "RDP Monitor",
+                    MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        private static string SettingsFilePath
+            => Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "appsettings.json");
+
+        private static void SaveSettingsFile(string path, AppSettings settings)
+        {
+            var options = new JsonSerializerOptions
+            {
+                WriteIndented = true,
+                Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+            };
+            File.WriteAllText(path, JsonSerializer.Serialize(settings, options));
         }
 
         protected override void Dispose(bool disposing)
@@ -406,11 +508,22 @@ namespace RdpMonitorApp
         private void InitializeTrayIcon()
         {
             _trayMenu = new ContextMenuStrip();
-            var openItem = new ToolStripMenuItem("Открыть окно");
-            openItem.Click += (_, _) => RestoreFromTray();
-            var exitItem = new ToolStripMenuItem("Выход");
-            exitItem.Click += (_, _) => Close();
-            _trayMenu.Items.Add(openItem);
+
+            var showLogItem = new ToolStripMenuItem("Показать лог");
+            showLogItem.Click += (_, _) => ShowLogFromTray();
+
+            var showAdaptersItem = new ToolStripMenuItem("Показать адаптеры");
+            showAdaptersItem.Click += (_, _) => ShowAdaptersFromTray();
+
+            var settingsItem = new ToolStripMenuItem("Настройки");
+            settingsItem.Click += (_, _) => ShowSettingsFromTray();
+
+            var exitItem = new ToolStripMenuItem("Выйти из программы");
+            exitItem.Click += (_, _) => ExitApplication();
+
+            _trayMenu.Items.Add(showLogItem);
+            _trayMenu.Items.Add(showAdaptersItem);
+            _trayMenu.Items.Add(settingsItem);
             _trayMenu.Items.Add(new ToolStripSeparator());
             _trayMenu.Items.Add(exitItem);
 
@@ -421,7 +534,7 @@ namespace RdpMonitorApp
                 Visible = true,
                 ContextMenuStrip = _trayMenu
             };
-            _notifyIcon.DoubleClick += (_, _) => RestoreFromTray();
+            _notifyIcon.DoubleClick += (_, _) => ShowLogFromTray();
         }
 
         private void RestoreFromTray()
@@ -431,6 +544,62 @@ namespace RdpMonitorApp
             Show();
             Activate();
             BringToFront();
+        }
+
+        private void HideToTray()
+        {
+            Hide();
+            if (!_trayHintShown)
+            {
+                _trayHintShown = true;
+                _notifyIcon?.ShowBalloonTip(
+                    3000,
+                    "RDP Monitor",
+                    "Программа продолжает работать в трее. Выход — через меню значка.",
+                    ToolTipIcon.Info);
+            }
+        }
+
+        private void ExitApplication()
+        {
+            _exitRequested = true;
+            Close();
+        }
+
+        private void ShowLogFromTray()
+        {
+            RestoreFromTray();
+            _logBox.SelectionStart = _logBox.TextLength;
+            _logBox.ScrollToCaret();
+            _logBox.Focus();
+        }
+
+        private void ShowAdaptersFromTray()
+        {
+            RestoreFromTray();
+            ShowAdaptersDialog();
+        }
+
+        private void ShowSettingsFromTray()
+        {
+            RestoreFromTray();
+            ShowSettingsDialog();
+        }
+
+        private void ShowAdaptersDialog()
+        {
+            using var form = new AdaptersForm(_settings?.RdpMonitor.NetworkAdapterName);
+            form.ShowDialog(this);
+        }
+
+        private void ShowSettingsDialog()
+        {
+            if (_settings == null)
+                return;
+
+            using var form = new SettingsForm(_settings);
+            if (form.ShowDialog(this) == DialogResult.OK)
+                ApplyNewSettings(form.Settings);
         }
 
         private void OnMonitorAlert(string message)
@@ -668,7 +837,7 @@ namespace RdpMonitorApp
 
         private static AppSettings LoadSettings(out string? notice)
         {
-            string jsonPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "appsettings.json");
+            string jsonPath = SettingsFilePath;
             AppSettings settings;
 
             if (!File.Exists(jsonPath))
