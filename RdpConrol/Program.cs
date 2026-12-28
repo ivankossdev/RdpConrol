@@ -1,5 +1,7 @@
 using System;
+using System.Linq;
 using System.Security.Principal;
+using System.ServiceProcess;
 using System.Threading;
 using System.Windows.Forms;
 
@@ -7,8 +9,41 @@ namespace RdpMonitorApp
 {
     internal static class Program
     {
+        private const string ServiceArgument = "--service";
+
         [STAThread]
-        private static int Main()
+        private static int Main(string[] args)
+        {
+            if (IsServiceMode(args))
+                return RunService();
+
+            return RunUi();
+        }
+
+        private static bool IsServiceMode(string[] args)
+            => args.Any(a => string.Equals(a, ServiceArgument, StringComparison.OrdinalIgnoreCase))
+               || (!Environment.UserInteractive && OperatingSystem.IsWindows());
+
+        private static int RunService()
+        {
+            var logBuffer = new ServiceLogBuffer();
+            Console.SetOut(logBuffer);
+            Console.SetError(logBuffer);
+
+            try
+            {
+                using var service = new RdpConrolWindowsService(logBuffer);
+                ServiceBase.Run(service);
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                ServiceDiagnostics.Write($"Фатальная ошибка службы: {ex}");
+                return 1;
+            }
+        }
+
+        private static int RunUi()
         {
             Application.SetHighDpiMode(HighDpiMode.SystemAware);
             Application.EnableVisualStyles();
@@ -24,22 +59,21 @@ namespace RdpMonitorApp
             if (!IsAdministrator())
             {
                 MessageBox.Show(
-                    "Для работы требуются права администратора. Запустите программу от имени администратора.",
+                    "Для управления службой требуются права администратора. Запустите программу от имени администратора.",
                     "RDP Monitor", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return 1;
             }
 
-            // Global\ защищает от второго экземпляра во всех сессиях Windows
-            // (в отличие от Local\, который действует только в пределах текущей сессии).
+            // Панель управления — отдельный экземпляр; служба при этом может работать постоянно.
             Mutex mutex;
             bool createdNew;
             try
             {
-                mutex = new Mutex(true, @"Global\RdpConrol.SingleInstance", out createdNew);
+                mutex = new Mutex(true, @"Global\RdpConrol.UI.SingleInstance", out createdNew);
             }
             catch (UnauthorizedAccessException)
             {
-                MessageBox.Show("RdpConrol уже запущен или существующий экземпляр недоступен.",
+                MessageBox.Show("Окно RdpConrol уже открыто или существующий экземпляр недоступен.",
                     "RDP Monitor", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return 0;
             }
@@ -48,7 +82,7 @@ namespace RdpMonitorApp
             {
                 if (!createdNew)
                 {
-                    MessageBox.Show("RdpConrol уже запущен.", "RDP Monitor",
+                    MessageBox.Show("Окно RdpConrol уже открыто.", "RDP Monitor",
                         MessageBoxButtons.OK, MessageBoxIcon.Information);
                     return 0;
                 }
