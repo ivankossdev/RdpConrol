@@ -16,7 +16,7 @@ namespace RdpMonitorApp
         private readonly HashSet<int> _failureLogonTypes;
         private readonly HashSet<int> _successLogonTypes;
         private readonly object _actionLock = new();
-        private bool _networkDisabled;
+        private volatile bool _networkDisabled;
         private bool _shutdownScheduled;
         private bool _disposed;
 
@@ -59,6 +59,12 @@ namespace RdpMonitorApp
         }
 
         public void Start() => _watcher.Enabled = true;
+
+        public bool IsNetworkDisabled => _networkDisabled;
+
+        public bool IsWhiteListed(string ip) => _failCounter.IsWhiteListed(ip);
+
+        public Dictionary<string, (int Count, DateTime LastAttempt)> GetStatistics() => _failCounter.GetStatistics();
 
         public void Stop()
         {
@@ -152,9 +158,7 @@ namespace RdpMonitorApp
 
         private void HandleThresholdReached(string ip)
         {
-            Console.ForegroundColor = ConsoleColor.Magenta;
             Console.WriteLine($"\n🚨 Достигнут порог для IP {ip} – выполняем действие: {_actionType}");
-            Console.ResetColor();
             _logger?.Log($"🚨 ПОРОГ ДОСТИГНУТ для IP {ip} – действие: {_actionType}");
 
             lock (_actionLock)
@@ -202,9 +206,7 @@ namespace RdpMonitorApp
                 if (!_networkDisabled)
                     return;
 
-                Console.ForegroundColor = ConsoleColor.Yellow;
                 Console.WriteLine($"🔄 Обнаружен успешный интерактивный вход ({ip}) – восстанавливаем сеть.");
-                Console.ResetColor();
                 _logger?.Log($"🔄 Восстановление сети после успешного входа (пользователь {user}, IP {ip})");
 
                 bool success = ShutdownHelper.EnableNetwork(_networkAdapterName);
@@ -226,9 +228,7 @@ namespace RdpMonitorApp
         {
             string localInfo = string.IsNullOrEmpty(_localIpAddress) ? "" : $" → {_localIpAddress}";
             string message = $"✅ УСПЕШНЫЙ ВХОД | Пользователь: {user,-20} | IP: {ip,-15} | Рабочая станция: {workstation} | LogonType: {logonType}{localInfo}";
-            Console.ForegroundColor = ConsoleColor.Green;
             Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] {message}");
-            Console.ResetColor();
             _logger?.Log(message);
         }
 
@@ -236,33 +236,8 @@ namespace RdpMonitorApp
         {
             string localInfo = string.IsNullOrEmpty(_localIpAddress) ? "" : $" → {_localIpAddress}";
             string message = $"❌ НЕУДАЧНАЯ ПОПЫТКА | Пользователь: {user,-20} | IP: {ip,-15} | Рабочая станция: {workstation} | LogonType: {logonType}{localInfo}";
-            Console.ForegroundColor = ConsoleColor.Red;
             Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] {message}");
-            Console.ResetColor();
             _logger?.Log(message);
-        }
-
-        public void PrintStatistics()
-        {
-            var stats = _failCounter.GetStatistics();
-            if (stats.Count == 0)
-            {
-                Console.WriteLine("Нет неудачных попыток в текущем окне.");
-                return;
-            }
-
-            Console.WriteLine("\nТекущие неудачные попытки входа (в пределах окна):");
-            Console.WriteLine(new string('-', 60));
-            Console.WriteLine($"{"IP-адрес",-25} {"Попыток",-10} {"Последняя попытка"}");
-            Console.WriteLine(new string('-', 60));
-
-            foreach (var kvp in stats)
-            {
-                bool isWhite = _failCounter.IsWhiteListed(kvp.Key);
-                string marker = isWhite ? " (белый)" : "";
-                Console.WriteLine($"{kvp.Key,-25} {kvp.Value.Count,-10} {kvp.Value.LastAttempt:HH:mm:ss}{marker}");
-            }
-            Console.WriteLine(new string('-', 60) + "\n");
         }
 
         public void Dispose()

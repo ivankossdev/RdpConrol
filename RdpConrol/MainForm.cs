@@ -1,0 +1,396 @@
+using System;
+using System.Drawing;
+using System.IO;
+using System.Linq;
+using System.Text.Json;
+using System.Windows.Forms;
+using Timer = System.Windows.Forms.Timer;
+
+namespace RdpMonitorApp
+{
+    internal sealed class MainForm : Form
+    {
+        private readonly RichTextBox _logBox = new();
+        private readonly DataGridView _statsGrid = new();
+        private readonly Label _statusLabel = new();
+        private readonly SplitContainer _split = new();
+        private readonly Timer _logTimer = new();
+        private readonly Timer _statsTimer = new();
+
+        private UiTextWriter? _writer;
+        private EventLogger? _logger;
+        private RdpMonitor? _monitor;
+        private AppSettings? _settings;
+        private bool _closing;
+
+        public MainForm()
+        {
+            Text = "RDP Monitor";
+            StartPosition = FormStartPosition.CenterScreen;
+            MinimumSize = new Size(900, 600);
+            Size = new Size(1150, 750);
+            Font = new Font("Segoe UI", 9F);
+            AutoScaleMode = AutoScaleMode.Font;
+
+            BuildUi();
+
+            _logTimer.Interval = 150;
+            _logTimer.Tick += (_, _) => FlushLog();
+            _statsTimer.Interval = 2000;
+            _statsTimer.Tick += (_, _) => UpdateStatistics();
+
+            Load += MainForm_Load;
+            FormClosing += MainForm_FormClosing;
+        }
+
+        private void BuildUi()
+        {
+            var root = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 1,
+                RowCount = 3,
+                Padding = new Padding(8)
+            };
+            root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            root.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+            _statusLabel.AutoSize = true;
+            _statusLabel.Text = "Инициализация...";
+            _statusLabel.Font = new Font("Segoe UI", 9F, FontStyle.Bold);
+            _statusLabel.ForeColor = Color.FromArgb(20, 60, 120);
+            _statusLabel.Margin = new Padding(0, 0, 0, 8);
+            root.Controls.Add(_statusLabel, 0, 0);
+
+            _split.Dock = DockStyle.Fill;
+            _split.Orientation = Orientation.Horizontal;
+            _split.SplitterWidth = 6;
+            root.Controls.Add(_split, 0, 1);
+
+            var logGroup = new GroupBox
+            {
+                Text = "Журнал событий",
+                Dock = DockStyle.Fill,
+                Padding = new Padding(6)
+            };
+            _logBox.Dock = DockStyle.Fill;
+            _logBox.ReadOnly = true;
+            _logBox.BackColor = SystemColors.Window;
+            _logBox.Font = new Font("Consolas", 9F);
+            _logBox.WordWrap = false;
+            _logBox.DetectUrls = false;
+            _logBox.ScrollBars = RichTextBoxScrollBars.Both;
+            logGroup.Controls.Add(_logBox);
+            _split.Panel1.Controls.Add(logGroup);
+
+            var statsGroup = new GroupBox
+            {
+                Text = "Неудачные попытки в текущем окне",
+                Dock = DockStyle.Fill,
+                Padding = new Padding(6)
+            };
+            _statsGrid.Dock = DockStyle.Fill;
+            _statsGrid.ReadOnly = true;
+            _statsGrid.AllowUserToAddRows = false;
+            _statsGrid.AllowUserToDeleteRows = false;
+            _statsGrid.AllowUserToResizeRows = false;
+            _statsGrid.RowHeadersVisible = false;
+            _statsGrid.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
+            _statsGrid.MultiSelect = false;
+            _statsGrid.AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill;
+            _statsGrid.BackgroundColor = SystemColors.Window;
+            _statsGrid.BorderStyle = BorderStyle.None;
+            _statsGrid.Columns.Add(new DataGridViewTextBoxColumn
+            {
+                Name = "ip",
+                HeaderText = "IP-адрес",
+                ReadOnly = true,
+                FillWeight = 50
+            });
+            _statsGrid.Columns.Add(new DataGridViewTextBoxColumn
+            {
+                Name = "count",
+                HeaderText = "Попыток",
+                ReadOnly = true,
+                FillWeight = 20
+            });
+            _statsGrid.Columns.Add(new DataGridViewTextBoxColumn
+            {
+                Name = "last",
+                HeaderText = "Последняя попытка",
+                ReadOnly = true,
+                FillWeight = 30
+            });
+            statsGroup.Controls.Add(_statsGrid);
+            _split.Panel2.Controls.Add(statsGroup);
+
+            var buttonPanel = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                FlowDirection = FlowDirection.RightToLeft,
+                AutoSize = true,
+                WrapContents = false,
+                Padding = new Padding(0, 8, 0, 0)
+            };
+
+            var exitButton = new Button { Text = "Выход", AutoSize = true, MinimumSize = new Size(100, 30) };
+            exitButton.Click += (_, _) => Close();
+
+            var clearButton = new Button { Text = "Очистить журнал", AutoSize = true, MinimumSize = new Size(140, 30) };
+            clearButton.Click += (_, _) =>
+            {
+                _writer?.Drain();
+                _logBox.Clear();
+            };
+
+            var adaptersButton = new Button { Text = "Показать адаптеры", AutoSize = true, MinimumSize = new Size(150, 30) };
+            adaptersButton.Click += (_, _) =>
+            {
+                NetworkAdapterHelper.PrintNetworkAdapters();
+                FlushLog();
+            };
+
+            buttonPanel.Controls.Add(exitButton);
+            buttonPanel.Controls.Add(clearButton);
+            buttonPanel.Controls.Add(adaptersButton);
+            root.Controls.Add(buttonPanel, 0, 2);
+
+            Controls.Add(root);
+        }
+
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            try
+            {
+                int distance = Math.Max(150, (int)(_split.Height * 0.62));
+                if (distance < _split.Height - 100)
+                    _split.SplitterDistance = distance;
+            }
+            catch (Exception)
+            {
+                // Не критично: останется положение разделителя по умолчанию.
+            }
+        }
+
+        private void MainForm_Load(object? sender, EventArgs e)
+        {
+            if (_writer != null)
+                return;
+
+            _writer = new UiTextWriter();
+            Console.SetOut(_writer);
+            Console.SetError(_writer);
+            _logTimer.Start();
+
+            try
+            {
+                var settings = LoadSettings(out string? notice);
+                _settings = settings;
+                if (!string.IsNullOrEmpty(notice))
+                    Console.WriteLine(notice);
+
+                PrintStartupInfo(settings);
+
+                if (settings.Logging.Enabled)
+                {
+                    string logDir = string.IsNullOrWhiteSpace(settings.Logging.LogDirectory)
+                        ? EventLogger.DefaultLogDirectory
+                        : settings.Logging.LogDirectory;
+                    _logger = new EventLogger(logDir, settings.Logging.FilePrefix);
+                    Console.WriteLine($"Логирование включено: {Path.Combine(logDir, $"{settings.Logging.FilePrefix}_YYYY-MM-DD.log")}");
+                }
+
+                _monitor = new RdpMonitor(settings, _logger);
+                _monitor.Start();
+                _statsTimer.Start();
+                UpdateStatistics();
+                FlushLog();
+            }
+            catch (Exception ex)
+            {
+                string message = $"Ошибка запуска: {ex.Message}";
+                _writer.WriteLine(message);
+                FlushLog();
+                _statusLabel.Text = "Мониторинг не запущен";
+                MessageBox.Show(this, message, "RDP Monitor", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                BeginInvoke(new Action(Close));
+            }
+        }
+
+        private void MainForm_FormClosing(object? sender, FormClosingEventArgs e)
+        {
+            if (_closing)
+                return;
+
+            _closing = true;
+            _logTimer.Stop();
+            _statsTimer.Stop();
+            FlushLog();
+
+            try
+            {
+                _monitor?.Stop();
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"Ошибка остановки монитора: {ex.Message}");
+            }
+
+            _monitor?.Dispose();
+            _monitor = null;
+            _logger?.Dispose();
+            _logger = null;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _logTimer.Dispose();
+                _statsTimer.Dispose();
+            }
+
+            base.Dispose(disposing);
+        }
+
+        private void FlushLog()
+        {
+            if (_writer == null || _logBox.IsDisposed)
+                return;
+
+            string text = _writer.Drain();
+            if (text.Length == 0)
+                return;
+
+            if (_logBox.TextLength > 400_000)
+            {
+                int removeCount = _logBox.TextLength - 200_000;
+                _logBox.Select(0, removeCount);
+                _logBox.SelectedText = string.Empty;
+            }
+
+            _logBox.AppendText(text);
+            _logBox.SelectionStart = _logBox.TextLength;
+            _logBox.ScrollToCaret();
+        }
+
+        private void UpdateStatistics()
+        {
+            if (_monitor == null)
+                return;
+
+            var stats = _monitor.GetStatistics();
+            _statsGrid.SuspendLayout();
+            try
+            {
+                _statsGrid.Rows.Clear();
+                foreach (var kvp in stats.OrderByDescending(k => k.Value.Count).ThenBy(k => k.Key))
+                {
+                    string ip = kvp.Key + (_monitor.IsWhiteListed(kvp.Key) ? " (белый)" : "");
+                    _statsGrid.Rows.Add(ip, kvp.Value.Count, kvp.Value.LastAttempt.ToString("HH:mm:ss"));
+                }
+            }
+            finally
+            {
+                _statsGrid.ResumeLayout();
+            }
+
+            if (_settings != null)
+                _statusLabel.Text = BuildStatus(_settings);
+        }
+
+        private string BuildStatus(AppSettings settings)
+        {
+            var cfg = settings.RdpMonitor;
+            string adapter = string.IsNullOrWhiteSpace(cfg.NetworkAdapterName)
+                ? "все активные адаптеры"
+                : cfg.NetworkAdapterName;
+            string networkState = _monitor?.IsNetworkDisabled == true
+                ? "сеть отключена"
+                : "сеть в норме";
+
+            return $"Мониторинг запущен  |  Действие: {cfg.ActionType}  |  Адаптер: {adapter}  |  {networkState}";
+        }
+
+        private static void PrintStartupInfo(AppSettings settings)
+        {
+            var cfg = settings.RdpMonitor;
+
+            Console.WriteLine("==============================================================");
+            Console.WriteLine("  RDP Monitor – логирование входов и защита от перебора");
+            Console.WriteLine("==============================================================");
+            Console.WriteLine($"Порог: {cfg.FailThreshold} попыток за {cfg.WindowMinutes} мин.");
+            Console.WriteLine($"Белый список: {(cfg.WhiteList.Length == 0 ? "(пусто)" : string.Join(", ", cfg.WhiteList))}");
+            Console.WriteLine($"Действие при срабатывании: {cfg.ActionType}");
+            Console.WriteLine($"Типы неудачных входов: {string.Join(", ", cfg.FailureLogonTypes)}");
+            Console.WriteLine($"Типы успешных входов: {string.Join(", ", cfg.SuccessLogonTypes)}");
+
+            if (cfg.ActionType.Equals(nameof(RdpActionType.NetworkDisable), StringComparison.OrdinalIgnoreCase))
+            {
+                if (string.IsNullOrEmpty(cfg.NetworkAdapterName))
+                {
+                    Console.WriteLine("ВНИМАНИЕ: NetworkAdapterName не указан – будут отключены ВСЕ активные сетевые адаптеры (кроме loopback).");
+                }
+                else
+                {
+                    Console.WriteLine($"Отключаемый адаптер: {cfg.NetworkAdapterName}");
+                    string? ip = NetworkAdapterHelper.GetAdapterIpAddress(cfg.NetworkAdapterName);
+                    if (ip != null)
+                        Console.WriteLine($"Локальный IP адаптера: {ip}");
+                    else
+                        Console.WriteLine($"Не удалось определить IP для адаптера {cfg.NetworkAdapterName}");
+                }
+
+                Console.WriteLine("Сеть будет восстановлена при следующем успешном интерактивном входе (консоль, разблокировка, RDP).");
+            }
+
+            Console.WriteLine();
+        }
+
+        private static AppSettings LoadSettings(out string? notice)
+        {
+            string jsonPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "appsettings.json");
+            AppSettings settings;
+
+            if (!File.Exists(jsonPath))
+            {
+                notice = $"Файл {jsonPath} не найден, используются настройки по умолчанию.";
+                settings = new AppSettings();
+            }
+            else
+            {
+                notice = null;
+                try
+                {
+                    string json = File.ReadAllText(jsonPath);
+                    var options = new JsonSerializerOptions
+                    {
+                        PropertyNameCaseInsensitive = true,
+                        ReadCommentHandling = JsonCommentHandling.Skip,
+                        AllowTrailingCommas = true
+                    };
+                    settings = JsonSerializer.Deserialize<AppSettings>(json, options)
+                               ?? throw new InvalidOperationException("Файл настроек пуст.");
+                }
+                catch (JsonException ex)
+                {
+                    throw new InvalidOperationException($"Ошибка разбора {jsonPath}: {ex.Message}", ex);
+                }
+                catch (IOException ex)
+                {
+                    throw new InvalidOperationException($"Не удалось прочитать {jsonPath}: {ex.Message}", ex);
+                }
+            }
+
+            settings.Normalize();
+            var errors = settings.Validate();
+            if (errors.Count > 0)
+                throw new InvalidOperationException("Ошибки конфигурации:\n  - " + string.Join("\n  - ", errors));
+
+            return settings;
+        }
+    }
+}
