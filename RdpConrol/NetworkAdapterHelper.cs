@@ -1,33 +1,94 @@
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
+using System.Text.Json;
 
 namespace RdpMonitorApp
 {
+    public sealed class NetworkAdapterInfo
+    {
+        public string Name { get; init; } = "";
+        public string Description { get; init; } = "";
+        public string Status { get; init; } = "";
+        public string LinkSpeed { get; init; } = "";
+        public string Ipv4Addresses { get; init; } = "";
+    }
+
     public static class NetworkAdapterHelper
     {
-        public static void PrintNetworkAdapters()
+        private static readonly JsonSerializerOptions JsonOptions = new()
         {
-            var adapters = NetworkInterface.GetAllNetworkInterfaces();
-            Console.WriteLine("\nСписок сетевых адаптеров:");
-            Console.WriteLine(new string('-', 80));
-            Console.WriteLine($"{"Имя",-25} {"Статус",-10} {"Тип",-15} {"Скорость (Mbps)",-15} {"IPv4-адреса"}");
-            Console.WriteLine(new string('-', 80));
+            PropertyNameCaseInsensitive = true
+        };
 
-            foreach (var adapter in adapters)
+        /// <summary>
+        /// Возвращает список реальных сетевых адаптеров через Get-NetAdapter.
+        /// Именно эти имена ожидает Disable-NetAdapter/Enable-NetAdapter.
+        /// </summary>
+        public static IReadOnlyList<NetworkAdapterInfo> GetAdapters()
+        {
+            const string script = """
+                $ErrorActionPreference = 'Stop'
+                $result = @(Get-NetAdapter | Sort-Object Name | ForEach-Object {
+                    $ips = @(Get-NetIPAddress -InterfaceIndex $_.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+                        Select-Object -ExpandProperty IPAddress)
+                    [pscustomobject]@{
+                        Name = $_.Name
+                        Status = [string]$_.Status
+                        Description = [string]$_.InterfaceDescription
+                        LinkSpeed = [string]$_.LinkSpeed
+                        Ipv4 = ($ips -join ', ')
+                    }
+                })
+                ConvertTo-Json -InputObject $result -Compress -Depth 3
+                """;
+
+            if (!PowerShellRunner.TryRun(script, null, out string stdout, out string stderr, 10_000))
+                throw new InvalidOperationException($"Не удалось получить список адаптеров: {stderr}");
+
+            if (string.IsNullOrWhiteSpace(stdout))
+                return Array.Empty<NetworkAdapterInfo>();
+
+            try
             {
-                var ipProperties = adapter.GetIPProperties();
-                var ipv4Addresses = ipProperties.UnicastAddresses
-                    .Where(addr => addr.Address.AddressFamily == AddressFamily.InterNetwork)
-                    .Select(addr => addr.Address.ToString())
+                var items = JsonSerializer.Deserialize<List<AdapterDto>>(stdout, JsonOptions)
+                            ?? new List<AdapterDto>();
+
+                return items
+                    .Where(a => !string.IsNullOrWhiteSpace(a.Name))
+                    .Where(a => !string.Equals(a.Status, "Not Present", StringComparison.OrdinalIgnoreCase))
+                    .Select(a => new NetworkAdapterInfo
+                    {
+                        Name = a.Name!.Trim(),
+                        Description = a.Description ?? "",
+                        Status = TranslateStatus(a.Status),
+                        LinkSpeed = string.IsNullOrWhiteSpace(a.LinkSpeed) ? "—" : a.LinkSpeed!,
+                        Ipv4Addresses = string.IsNullOrWhiteSpace(a.Ipv4) ? "—" : a.Ipv4!
+                    })
                     .ToList();
-
-                string ipList = ipv4Addresses.Count > 0 ? string.Join(", ", ipv4Addresses) : "—";
-
-                Console.WriteLine($"{adapter.Name,-25} {adapter.OperationalStatus,-10} {adapter.NetworkInterfaceType,-15} {adapter.Speed / 1_000_000,-15} {ipList}");
             }
+            catch (JsonException ex)
+            {
+                throw new InvalidOperationException($"Некорректный ответ PowerShell: {ex.Message}", ex);
+            }
+        }
 
-            Console.WriteLine(new string('-', 80));
-            Console.WriteLine($"Всего адаптеров: {adapters.Length}\n");
+        private static string TranslateStatus(string? status)
+        {
+            if (string.IsNullOrWhiteSpace(status))
+                return "—";
+
+            return status.Trim() switch
+            {
+                "Up" => "Подключён (Up)",
+                "Disconnected" => "Нет подключения (Disconnected)",
+                "Disabled" => "Отключён (Disabled)",
+                "Not Present" => "Отсутствует (Not Present)",
+                "Dormant" => "Ожидает (Dormant)",
+                "Lower Layer Down" => "Нет связи (Lower Layer Down)",
+                "Test" => "Проверка (Test)",
+                "Unknown" => "Неизвестно (Unknown)",
+                _ => status.Trim()
+            };
         }
 
         /// <summary>
@@ -49,6 +110,15 @@ namespace RdpMonitorApp
                 .FirstOrDefault(addr => addr.Address.AddressFamily == AddressFamily.InterNetwork);
 
             return ipv4Address?.Address.ToString();
+        }
+
+        private sealed class AdapterDto
+        {
+            public string? Name { get; set; }
+            public string? Status { get; set; }
+            public string? Description { get; set; }
+            public string? LinkSpeed { get; set; }
+            public string? Ipv4 { get; set; }
         }
     }
 }

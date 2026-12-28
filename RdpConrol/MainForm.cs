@@ -148,8 +148,8 @@ namespace RdpMonitorApp
             var adaptersButton = new Button { Text = "Показать адаптеры", AutoSize = true, MinimumSize = new Size(150, 30) };
             adaptersButton.Click += (_, _) =>
             {
-                NetworkAdapterHelper.PrintNetworkAdapters();
-                FlushLog();
+                using var form = new AdaptersForm(_settings?.RdpMonitor.NetworkAdapterName);
+                form.ShowDialog(this);
             };
 
             buttonPanel.Controls.Add(exitButton);
