@@ -11,7 +11,41 @@ public class AppSettingsTests
         settings.Normalize();
 
         Assert.Empty(settings.Validate());
-        Assert.Equal(nameof(RdpActionType.NetworkDisable), settings.RdpMonitor.ActionType);
+        Assert.Equal(nameof(RdpActionType.FirewallBlock), settings.RdpMonitor.ActionType);
+        Assert.Equal(30, settings.RdpMonitor.BlockDurationMinutes);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    [InlineData(525601)]
+    public void Validate_RejectsInvalidBlockDuration(int minutes)
+    {
+        var settings = new AppSettings();
+        settings.RdpMonitor.BlockDurationMinutes = minutes;
+
+        Assert.Contains(settings.Validate(), e => e.Contains("BlockDurationMinutes"));
+    }
+
+    [Theory]
+    [InlineData("FirewallBlock", RdpActionType.FirewallBlock)]
+    [InlineData("firewallblock", RdpActionType.FirewallBlock)]
+    [InlineData("AlertOnly", RdpActionType.AlertOnly)]
+    [InlineData("NetworkDisable", RdpActionType.NetworkDisable)]
+    [InlineData("Shutdown", RdpActionType.Shutdown)]
+    public void TryParseActionType_RecognizesKnownValues(string value, RdpActionType expected)
+    {
+        Assert.True(AppSettings.TryParseActionType(value, out RdpActionType actual));
+        Assert.Equal(expected, actual);
+    }
+
+    [Theory]
+    [InlineData("Unknown")]
+    [InlineData("")]
+    [InlineData(null)]
+    public void TryParseActionType_RejectsUnknownValues(string? value)
+    {
+        Assert.False(AppSettings.TryParseActionType(value, out _));
     }
 
     [Fact]
@@ -56,7 +90,7 @@ public class AppSettingsTests
 
         Assert.Empty(settings.Validate());
         Assert.Empty(settings.RdpMonitor.WhiteList);
-        Assert.Equal(nameof(RdpActionType.NetworkDisable), settings.RdpMonitor.ActionType);
+        Assert.Equal(nameof(RdpActionType.FirewallBlock), settings.RdpMonitor.ActionType);
         Assert.Equal("", settings.RdpMonitor.NetworkAdapterName);
         Assert.NotEmpty(settings.RdpMonitor.FailureLogonTypes);
         Assert.NotEmpty(settings.RdpMonitor.SuccessLogonTypes);

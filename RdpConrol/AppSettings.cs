@@ -4,6 +4,8 @@ namespace RdpMonitorApp
 {
     public enum RdpActionType
     {
+        FirewallBlock,
+        AlertOnly,
         NetworkDisable,
         Shutdown
     }
@@ -28,7 +30,7 @@ namespace RdpMonitorApp
                 .ToArray();
 
             RdpMonitor.ActionType = string.IsNullOrWhiteSpace(RdpMonitor.ActionType)
-                ? nameof(RdpActionType.NetworkDisable)
+                ? nameof(RdpActionType.FirewallBlock)
                 : RdpMonitor.ActionType.Trim();
 
             RdpMonitor.NetworkAdapterName = RdpMonitor.NetworkAdapterName?.Trim() ?? "";
@@ -51,7 +53,8 @@ namespace RdpMonitorApp
             if (!TryParseActionType(RdpMonitor.ActionType, out _))
             {
                 errors.Add($"RdpMonitor.ActionType: недопустимое значение \"{RdpMonitor.ActionType}\". " +
-                           $"Допустимо: {nameof(RdpActionType.NetworkDisable)} или {nameof(RdpActionType.Shutdown)}.");
+                           $"Допустимо: {nameof(RdpActionType.FirewallBlock)}, {nameof(RdpActionType.AlertOnly)}, " +
+                           $"{nameof(RdpActionType.NetworkDisable)} или {nameof(RdpActionType.Shutdown)}.");
             }
 
             if (RdpMonitor.FailThreshold < 1)
@@ -62,6 +65,9 @@ namespace RdpMonitorApp
 
             if (RdpMonitor.ShutdownDelaySeconds < 0)
                 errors.Add("RdpMonitor.ShutdownDelaySeconds не может быть отрицательным.");
+
+            if (RdpMonitor.BlockDurationMinutes < 1 || RdpMonitor.BlockDurationMinutes > 525600)
+                errors.Add("RdpMonitor.BlockDurationMinutes должен быть от 1 до 525600 (не более года).");
 
             ValidateLogonTypes(errors, "RdpMonitor.FailureLogonTypes", RdpMonitor.FailureLogonTypes);
             ValidateLogonTypes(errors, "RdpMonitor.SuccessLogonTypes", RdpMonitor.SuccessLogonTypes);
@@ -89,20 +95,17 @@ namespace RdpMonitorApp
 
         public static bool TryParseActionType(string? value, out RdpActionType actionType)
         {
-            actionType = RdpActionType.NetworkDisable;
+            actionType = RdpActionType.FirewallBlock;
             if (string.IsNullOrWhiteSpace(value))
                 return false;
 
-            if (value.Trim().Equals(nameof(RdpActionType.NetworkDisable), StringComparison.OrdinalIgnoreCase))
+            foreach (RdpActionType candidate in Enum.GetValues<RdpActionType>())
             {
-                actionType = RdpActionType.NetworkDisable;
-                return true;
-            }
-
-            if (value.Trim().Equals(nameof(RdpActionType.Shutdown), StringComparison.OrdinalIgnoreCase))
-            {
-                actionType = RdpActionType.Shutdown;
-                return true;
+                if (value.Trim().Equals(candidate.ToString(), StringComparison.OrdinalIgnoreCase))
+                {
+                    actionType = candidate;
+                    return true;
+                }
             }
 
             return false;
@@ -115,8 +118,9 @@ namespace RdpMonitorApp
         public int FailThreshold { get; set; } = 5;
         public int WindowMinutes { get; set; } = 5;
         public int ShutdownDelaySeconds { get; set; } = 10;
-        public string ActionType { get; set; } = nameof(RdpActionType.NetworkDisable);
+        public string ActionType { get; set; } = nameof(RdpActionType.FirewallBlock);
         public string NetworkAdapterName { get; set; } = "";
+        public int BlockDurationMinutes { get; set; } = 30;
 
         /// <summary>
         /// Типы входа (LogonType), которые считаются неудачными попытками RDP.

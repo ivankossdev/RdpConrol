@@ -12,7 +12,14 @@ namespace RdpMonitorApp
 
         public static bool TryRun(
             string script,
-            string? adapterName,
+            out string stdout,
+            out string stderr,
+            int timeoutMs = DefaultTimeoutMs)
+            => TryRunWithEnvironment(script, null, out stdout, out stderr, timeoutMs);
+
+        public static bool TryRunWithEnvironment(
+            string script,
+            IReadOnlyDictionary<string, string>? environment,
             out string stdout,
             out string stderr,
             int timeoutMs = DefaultTimeoutMs)
@@ -34,8 +41,11 @@ namespace RdpMonitorApp
                 psi.ArgumentList.Add("-Command");
                 psi.ArgumentList.Add(script);
 
-                if (!string.IsNullOrWhiteSpace(adapterName))
-                    psi.Environment[AdapterNameVariable] = adapterName;
+                if (environment != null)
+                {
+                    foreach (var pair in environment)
+                        psi.Environment[pair.Key] = pair.Value;
+                }
 
                 using var process = Process.Start(psi);
                 if (process == null)

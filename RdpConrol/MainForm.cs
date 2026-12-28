@@ -12,15 +12,21 @@ namespace RdpMonitorApp
     {
         private readonly RichTextBox _logBox = new();
         private readonly DataGridView _statsGrid = new();
+        private readonly DataGridView _blockedGrid = new();
+        private readonly TabPage _blockedTab = new("Заблокированные IP (0)");
         private readonly Label _statusLabel = new();
         private readonly SplitContainer _split = new();
         private readonly Timer _logTimer = new();
         private readonly Timer _statsTimer = new();
+        private readonly Timer _blockTimer = new();
 
         private UiTextWriter? _writer;
         private EventLogger? _logger;
         private RdpMonitor? _monitor;
+        private FirewallBlocker? _firewallBlocker;
         private AppSettings? _settings;
+        private NotifyIcon? _notifyIcon;
+        private ContextMenuStrip? _trayMenu;
         private bool _closing;
 
         public MainForm()
@@ -38,6 +44,8 @@ namespace RdpMonitorApp
             _logTimer.Tick += (_, _) => FlushLog();
             _statsTimer.Interval = 2000;
             _statsTimer.Tick += (_, _) => UpdateStatistics();
+            _blockTimer.Interval = 15_000;
+            _blockTimer.Tick += (_, _) => _firewallBlocker?.RemoveExpiredBlocks();
 
             Load += MainForm_Load;
             FormClosing += MainForm_FormClosing;
@@ -124,7 +132,57 @@ namespace RdpMonitorApp
                 FillWeight = 30
             });
             statsGroup.Controls.Add(_statsGrid);
-            _split.Panel2.Controls.Add(statsGroup);
+
+            var tabs = new TabControl { Dock = DockStyle.Fill };
+            var statsTab = new TabPage("Неудачные попытки") { Padding = new Padding(4) };
+            statsTab.Controls.Add(statsGroup);
+
+            _blockedTab.Padding = new Padding(4);
+            var blockedGroup = new GroupBox
+            {
+                Text = "Временные блокировки Windows Firewall",
+                Dock = DockStyle.Fill,
+                Padding = new Padding(6)
+            };
+            _blockedGrid.Dock = DockStyle.Fill;
+            _blockedGrid.AllowUserToAddRows = false;
+            _blockedGrid.AllowUserToDeleteRows = false;
+            _blockedGrid.AllowUserToResizeRows = false;
+            _blockedGrid.RowHeadersVisible = false;
+            _blockedGrid.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
+            _blockedGrid.MultiSelect = false;
+            _blockedGrid.AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill;
+            _blockedGrid.BackgroundColor = SystemColors.Window;
+            _blockedGrid.BorderStyle = BorderStyle.None;
+            _blockedGrid.Columns.Add(new DataGridViewTextBoxColumn
+            {
+                Name = "ip",
+                HeaderText = "IP-адрес",
+                ReadOnly = true,
+                FillWeight = 35f
+            });
+            _blockedGrid.Columns.Add(new DataGridViewTextBoxColumn
+            {
+                Name = "until",
+                HeaderText = "Действует до (локальное время)",
+                ReadOnly = true,
+                FillWeight = 35f
+            });
+            _blockedGrid.Columns.Add(new DataGridViewButtonColumn
+            {
+                Name = "unblock",
+                HeaderText = "",
+                Text = "Разблокировать",
+                UseColumnTextForButtonValue = true,
+                FillWeight = 30f
+            });
+            _blockedGrid.CellContentClick += BlockedGrid_CellContentClick;
+            blockedGroup.Controls.Add(_blockedGrid);
+            _blockedTab.Controls.Add(blockedGroup);
+
+            tabs.TabPages.Add(statsTab);
+            tabs.TabPages.Add(_blockedTab);
+            _split.Panel2.Controls.Add(tabs);
 
             var buttonPanel = new FlowLayoutPanel
             {
@@ -187,6 +245,8 @@ namespace RdpMonitorApp
 
             try
             {
+                InitializeTrayIcon();
+
                 var settings = LoadSettings(out string? notice);
                 _settings = settings;
                 if (!string.IsNullOrEmpty(notice))
@@ -203,9 +263,17 @@ namespace RdpMonitorApp
                     Console.WriteLine($"Логирование включено: {Path.Combine(logDir, $"{settings.Logging.FilePrefix}_YYYY-MM-DD.log")}");
                 }
 
-                _monitor = new RdpMonitor(settings, _logger);
+                _firewallBlocker = new FirewallBlocker();
+                _firewallBlocker.BlocksChanged += FirewallBlocker_BlocksChanged;
+                if (!_firewallBlocker.CleanupOnStartup(out string cleanupError))
+                    Console.WriteLine($"Предупреждение: не удалось очистить/восстановить правила Windows Firewall: {cleanupError}");
+                UpdateBlockedIps();
+
+                _monitor = new RdpMonitor(settings, _logger, _firewallBlocker);
+                _monitor.AlertRaised += OnMonitorAlert;
                 _monitor.Start();
                 _statsTimer.Start();
+                _blockTimer.Start();
                 UpdateStatistics();
                 FlushLog();
             }
@@ -228,7 +296,13 @@ namespace RdpMonitorApp
             _closing = true;
             _logTimer.Stop();
             _statsTimer.Stop();
+            _blockTimer.Stop();
             FlushLog();
+
+            if (_monitor != null)
+                _monitor.AlertRaised -= OnMonitorAlert;
+            if (_firewallBlocker != null)
+                _firewallBlocker.BlocksChanged -= FirewallBlocker_BlocksChanged;
 
             try
             {
@@ -243,6 +317,16 @@ namespace RdpMonitorApp
             _monitor = null;
             _logger?.Dispose();
             _logger = null;
+
+            if (_notifyIcon != null)
+            {
+                _notifyIcon.Visible = false;
+                _notifyIcon.Dispose();
+                _notifyIcon = null;
+            }
+
+            _trayMenu?.Dispose();
+            _trayMenu = null;
         }
 
         protected override void Dispose(bool disposing)
@@ -251,9 +335,128 @@ namespace RdpMonitorApp
             {
                 _logTimer.Dispose();
                 _statsTimer.Dispose();
+                _blockTimer.Dispose();
             }
 
             base.Dispose(disposing);
+        }
+
+        private void InitializeTrayIcon()
+        {
+            _trayMenu = new ContextMenuStrip();
+            var openItem = new ToolStripMenuItem("Открыть окно");
+            openItem.Click += (_, _) => RestoreFromTray();
+            var exitItem = new ToolStripMenuItem("Выход");
+            exitItem.Click += (_, _) => Close();
+            _trayMenu.Items.Add(openItem);
+            _trayMenu.Items.Add(new ToolStripSeparator());
+            _trayMenu.Items.Add(exitItem);
+
+            _notifyIcon = new NotifyIcon
+            {
+                Icon = SystemIcons.Application,
+                Text = "RDP Monitor",
+                Visible = true,
+                ContextMenuStrip = _trayMenu
+            };
+            _notifyIcon.DoubleClick += (_, _) => RestoreFromTray();
+        }
+
+        private void RestoreFromTray()
+        {
+            if (WindowState == FormWindowState.Minimized)
+                WindowState = FormWindowState.Normal;
+            Show();
+            Activate();
+            BringToFront();
+        }
+
+        private void OnMonitorAlert(string message)
+        {
+            if (IsDisposed)
+                return;
+
+            if (InvokeRequired)
+            {
+                try
+                {
+                    BeginInvoke(new Action<string>(OnMonitorAlert), message);
+                }
+                catch (InvalidOperationException)
+                {
+                    // Окно уже закрывается.
+                }
+
+                return;
+            }
+
+            _notifyIcon?.ShowBalloonTip(5000, "RDP Monitor", message, ToolTipIcon.Warning);
+        }
+
+        private void FirewallBlocker_BlocksChanged()
+        {
+            if (IsDisposed)
+                return;
+
+            if (InvokeRequired)
+            {
+                try
+                {
+                    BeginInvoke(new Action(UpdateBlockedIps));
+                }
+                catch (InvalidOperationException)
+                {
+                    // Окно уже закрывается.
+                }
+
+                return;
+            }
+
+            UpdateBlockedIps();
+        }
+
+        private void UpdateBlockedIps()
+        {
+            if (_firewallBlocker == null || _blockedGrid.IsDisposed)
+                return;
+
+            var blocks = _firewallBlocker.GetBlocks();
+            _blockedGrid.SuspendLayout();
+            try
+            {
+                _blockedGrid.Rows.Clear();
+                foreach (var block in blocks)
+                {
+                    _blockedGrid.Rows.Add(
+                        block.Ip,
+                        block.BlockedUntilUtc.ToLocalTime().ToString("dd.MM.yyyy HH:mm:ss"),
+                        "");
+                }
+            }
+            finally
+            {
+                _blockedGrid.ResumeLayout();
+            }
+
+            _blockedTab.Text = $"Заблокированные IP ({blocks.Count})";
+        }
+
+        private void BlockedGrid_CellContentClick(object? sender, DataGridViewCellEventArgs e)
+        {
+            if (e.RowIndex < 0 || e.ColumnIndex < 0 || _firewallBlocker == null)
+                return;
+            if (_blockedGrid.Columns[e.ColumnIndex].Name != "unblock")
+                return;
+
+            string? ip = _blockedGrid.Rows[e.RowIndex].Cells["ip"].Value?.ToString();
+            if (string.IsNullOrEmpty(ip))
+                return;
+
+            if (!_firewallBlocker.UnblockIp(ip, out string error))
+            {
+                MessageBox.Show(this, $"Не удалось разблокировать {ip}: {error}", "RDP Monitor",
+                    MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
         }
 
         private void FlushLog()
@@ -305,14 +508,29 @@ namespace RdpMonitorApp
         private string BuildStatus(AppSettings settings)
         {
             var cfg = settings.RdpMonitor;
-            string adapter = string.IsNullOrWhiteSpace(cfg.NetworkAdapterName)
-                ? "все активные адаптеры"
-                : cfg.NetworkAdapterName;
-            string networkState = _monitor?.IsNetworkDisabled == true
-                ? "сеть отключена"
-                : "сеть в норме";
+            string details;
 
-            return $"Мониторинг запущен  |  Действие: {cfg.ActionType}  |  Адаптер: {adapter}  |  {networkState}";
+            if (AppSettings.TryParseActionType(cfg.ActionType, out RdpActionType actionType))
+            {
+                details = actionType switch
+                {
+                    RdpActionType.FirewallBlock =>
+                        $"блокировка IP в Windows Firewall на {cfg.BlockDurationMinutes} мин. " +
+                        $"(сейчас заблокировано: {_firewallBlocker?.GetBlocks().Count ?? 0})",
+                    RdpActionType.AlertOnly => "только уведомления, без блокировки",
+                    RdpActionType.NetworkDisable => string.IsNullOrWhiteSpace(cfg.NetworkAdapterName)
+                        ? $"отключение всех активных адаптеров{(_monitor?.IsNetworkDisabled == true ? " (сеть отключена)" : "")}"
+                        : $"отключение адаптера {cfg.NetworkAdapterName}{(_monitor?.IsNetworkDisabled == true ? " (сеть отключена)" : "")}",
+                    RdpActionType.Shutdown => $"выключение через {cfg.ShutdownDelaySeconds} сек.",
+                    _ => cfg.ActionType
+                };
+            }
+            else
+            {
+                details = cfg.ActionType;
+            }
+
+            return $"Мониторинг запущен  |  Действие: {cfg.ActionType} — {details}";
         }
 
         private static void PrintStartupInfo(AppSettings settings)
@@ -345,6 +563,19 @@ namespace RdpMonitorApp
                 }
 
                 Console.WriteLine("Сеть будет восстановлена при следующем успешном интерактивном входе (консоль, разблокировка, RDP).");
+            }
+            else if (cfg.ActionType.Equals(nameof(RdpActionType.FirewallBlock), StringComparison.OrdinalIgnoreCase))
+            {
+                Console.WriteLine($"IP атакующего будет заблокирован в Windows Firewall на {cfg.BlockDurationMinutes} мин. " +
+                                  "Правило снимается автоматически по истечении срока, пока программа запущена.");
+            }
+            else if (cfg.ActionType.Equals(nameof(RdpActionType.AlertOnly), StringComparison.OrdinalIgnoreCase))
+            {
+                Console.WriteLine("Режим AlertOnly: будут только уведомления в окне и в трее, без блокировки.");
+            }
+            else if (cfg.ActionType.Equals(nameof(RdpActionType.Shutdown), StringComparison.OrdinalIgnoreCase))
+            {
+                Console.WriteLine($"Компьютер будет выключен через {cfg.ShutdownDelaySeconds} сек. после срабатывания.");
             }
 
             Console.WriteLine();

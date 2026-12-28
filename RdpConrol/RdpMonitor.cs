@@ -11,6 +11,8 @@ namespace RdpMonitorApp
         private readonly RdpActionType _actionType;
         private readonly string _networkAdapterName;
         private readonly int _shutdownDelay;
+        private readonly int _blockDurationMinutes;
+        private readonly FirewallBlocker _firewallBlocker;
         private readonly string? _localIpAddress;
         private readonly EventLogger? _logger;
         private readonly HashSet<int> _failureLogonTypes;
@@ -20,7 +22,9 @@ namespace RdpMonitorApp
         private bool _shutdownScheduled;
         private bool _disposed;
 
-        public RdpMonitor(AppSettings settings, EventLogger? logger = null)
+        public event Action<string>? AlertRaised;
+
+        public RdpMonitor(AppSettings settings, EventLogger? logger = null, FirewallBlocker? firewallBlocker = null)
         {
             ArgumentNullException.ThrowIfNull(settings);
             var cfg = settings.RdpMonitor;
@@ -29,11 +33,14 @@ namespace RdpMonitorApp
             {
                 throw new InvalidOperationException(
                     $"Недопустимое значение ActionType: \"{cfg.ActionType}\". " +
-                    $"Допустимо: {nameof(RdpActionType.NetworkDisable)} или {nameof(RdpActionType.Shutdown)}.");
+                    $"Допустимо: {nameof(RdpActionType.FirewallBlock)}, {nameof(RdpActionType.AlertOnly)}, " +
+                    $"{nameof(RdpActionType.NetworkDisable)} или {nameof(RdpActionType.Shutdown)}.");
             }
 
             _networkAdapterName = cfg.NetworkAdapterName ?? "";
             _shutdownDelay = cfg.ShutdownDelaySeconds;
+            _blockDurationMinutes = Math.Clamp(cfg.BlockDurationMinutes, 1, 525600);
+            _firewallBlocker = firewallBlocker ?? new FirewallBlocker();
             _logger = logger;
             _failureLogonTypes = new HashSet<int>(cfg.FailureLogonTypes ?? new[] { 3, 10 });
             _successLogonTypes = new HashSet<int>(cfg.SuccessLogonTypes ?? new[] { 2, 7, 10, 11 });
@@ -161,6 +168,8 @@ namespace RdpMonitorApp
             Console.WriteLine($"\n🚨 Достигнут порог для IP {ip} – выполняем действие: {_actionType}");
             _logger?.Log($"🚨 ПОРОГ ДОСТИГНУТ для IP {ip} – действие: {_actionType}");
 
+            string? alert = null;
+
             lock (_actionLock)
             {
                 if (_actionType == RdpActionType.NetworkDisable)
@@ -168,34 +177,83 @@ namespace RdpMonitorApp
                     if (_networkDisabled)
                     {
                         Console.WriteLine("Сеть уже отключена, повторное действие не выполняется.");
-                        return;
                     }
-
-                    bool success = ShutdownHelper.DisableNetwork(_networkAdapterName);
-                    if (success)
+                    else if (ShutdownHelper.DisableNetwork(_networkAdapterName))
                     {
                         _networkDisabled = true;
                         MonitorStateStore.SetNetworkDisabled(true);
+                        alert = $"IP {ip}: сработала защита, сетевой адаптер отключён.";
                     }
                     else
                     {
                         Console.WriteLine("Не удалось отключить сеть. Возможно, имя адаптера указано неверно.");
-                        Console.WriteLine("Для просмотра доступных адаптеров запустите программу с параметром --list");
+                        Console.WriteLine("Для просмотра доступных адаптеров используйте кнопку «Показать адаптеры» в окне программы.");
                         _logger?.Log("❌ Ошибка отключения сети: адаптер не найден или неверное имя.");
+                        alert = $"IP {ip}: не удалось отключить сетевой адаптер.";
                     }
                 }
-                else
+                else if (_actionType == RdpActionType.Shutdown)
                 {
                     if (_shutdownScheduled)
                     {
                         Console.WriteLine("Выключение уже запланировано, повторное действие не выполняется.");
-                        return;
                     }
-
-                    _shutdownScheduled = ShutdownHelper.Shutdown(_shutdownDelay);
-                    if (!_shutdownScheduled)
-                        _logger?.Log("❌ Ошибка выполнения команды выключения.");
+                    else
+                    {
+                        _shutdownScheduled = ShutdownHelper.Shutdown(_shutdownDelay);
+                        if (_shutdownScheduled)
+                        {
+                            alert = $"IP {ip}: сработала защита, выключение запланировано через {_shutdownDelay} сек.";
+                        }
+                        else
+                        {
+                            _logger?.Log("❌ Ошибка выполнения команды выключения.");
+                            alert = $"IP {ip}: не удалось запланировать выключение.";
+                        }
+                    }
                 }
+                else if (_actionType == RdpActionType.FirewallBlock)
+                {
+                    if (ip == IpMatcher.Local)
+                    {
+                        Console.WriteLine("Локальный адрес нельзя заблокировать в Windows Firewall; действие пропущено.");
+                        _logger?.Log("Локальный адрес нельзя заблокировать в Windows Firewall; действие пропущено.");
+                        alert = $"IP {ip}: локальный адрес нельзя заблокировать в Windows Firewall.";
+                    }
+                    else if (_firewallBlocker.BlockIp(ip, TimeSpan.FromMinutes(_blockDurationMinutes), out string blockError))
+                    {
+                        Console.WriteLine($"⛔ IP {ip} заблокирован в Windows Firewall на {_blockDurationMinutes} мин.");
+                        _logger?.Log($"⛔ IP {ip} заблокирован в Windows Firewall на {_blockDurationMinutes} мин.");
+                        alert = $"IP {ip}: заблокирован в Windows Firewall на {_blockDurationMinutes} мин.";
+                    }
+                    else
+                    {
+                        Console.WriteLine($"Не удалось заблокировать IP {ip}: {blockError}");
+                        _logger?.Log($"❌ Не удалось заблокировать IP {ip}: {blockError}");
+                        alert = $"IP {ip}: не удалось заблокировать в Windows Firewall: {blockError}";
+                    }
+                }
+                else if (_actionType == RdpActionType.AlertOnly)
+                {
+                    Console.WriteLine($"Режим AlertOnly: IP {ip} зафиксирован, блокировка не выполняется.");
+                    _logger?.Log($"AlertOnly: IP {ip} зафиксирован.");
+                    alert = $"IP {ip}: обнаружена попытка подбора пароля (режим только уведомления).";
+                }
+            }
+
+            if (alert != null)
+                RaiseAlert(alert);
+        }
+
+        private void RaiseAlert(string message)
+        {
+            try
+            {
+                AlertRaised?.Invoke(message);
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"Ошибка обработки уведомления: {ex.Message}");
             }
         }
 

@@ -42,7 +42,7 @@ namespace RdpMonitorApp
                 ConvertTo-Json -InputObject $result -Compress -Depth 3
                 """;
 
-            if (!PowerShellRunner.TryRun(script, null, out string stdout, out string stderr, 10_000))
+            if (!PowerShellRunner.TryRun(script, out string stdout, out string stderr, 10_000))
                 throw new InvalidOperationException($"Не удалось получить список адаптеров: {stderr}");
 
             if (string.IsNullOrWhiteSpace(stdout))

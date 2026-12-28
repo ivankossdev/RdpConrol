@@ -90,7 +90,16 @@ namespace RdpMonitorApp
 
         private static bool RunPowerShell(string script, string? adapterName, string operation)
         {
-            if (!PowerShellRunner.TryRun(script, adapterName, out _, out string error))
+            Dictionary<string, string>? environment = null;
+            if (!string.IsNullOrWhiteSpace(adapterName))
+            {
+                environment = new Dictionary<string, string>
+                {
+                    [PowerShellRunner.AdapterNameVariable] = adapterName
+                };
+            }
+
+            if (!PowerShellRunner.TryRunWithEnvironment(script, environment, out _, out string error))
             {
                 Console.WriteLine($"Ошибка при {operation}: {(string.IsNullOrEmpty(error) ? "неизвестная ошибка" : error)}");
                 return false;
