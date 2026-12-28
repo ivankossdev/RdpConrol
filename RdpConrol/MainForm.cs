@@ -62,13 +62,12 @@ namespace RdpMonitorApp
             {
                 Dock = DockStyle.Fill,
                 ColumnCount = 1,
-                RowCount = 3,
+                RowCount = 2,
                 Padding = new Padding(8)
             };
             root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
-            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
             _statusLabel.AutoSize = true;
             _statusLabel.Text = "Инициализация...";
@@ -204,7 +203,7 @@ namespace RdpMonitorApp
             _blockedTab.Padding = new Padding(4);
             var blockedGroup = new GroupBox
             {
-                Text = "Временные блокировки Windows Firewall",
+                Text = "Временные блокировки Windows Firewall (двойной клик по строке — разблокировать)",
                 Dock = DockStyle.Fill,
                 Padding = new Padding(6)
             };
@@ -223,24 +222,16 @@ namespace RdpMonitorApp
                 Name = "ip",
                 HeaderText = "IP-адрес",
                 ReadOnly = true,
-                FillWeight = 35f
+                FillWeight = 45f
             });
             _blockedGrid.Columns.Add(new DataGridViewTextBoxColumn
             {
                 Name = "until",
                 HeaderText = "Действует до (локальное время)",
                 ReadOnly = true,
-                FillWeight = 35f
+                FillWeight = 55f
             });
-            _blockedGrid.Columns.Add(new DataGridViewButtonColumn
-            {
-                Name = "unblock",
-                HeaderText = "",
-                Text = "Разблокировать",
-                UseColumnTextForButtonValue = true,
-                FillWeight = 30f
-            });
-            _blockedGrid.CellContentClick += BlockedGrid_CellContentClick;
+            _blockedGrid.CellDoubleClick += BlockedGrid_CellDoubleClick;
             blockedGroup.Controls.Add(_blockedGrid);
             _blockedTab.Controls.Add(blockedGroup);
 
@@ -248,33 +239,6 @@ namespace RdpMonitorApp
             tabs.TabPages.Add(_userStatsTab);
             tabs.TabPages.Add(_blockedTab);
             _split.Panel2.Controls.Add(tabs);
-
-            var buttonPanel = new FlowLayoutPanel
-            {
-                Dock = DockStyle.Fill,
-                FlowDirection = FlowDirection.RightToLeft,
-                AutoSize = true,
-                WrapContents = false,
-                Padding = new Padding(0, 8, 0, 0)
-            };
-
-            var exitButton = new Button { Text = "Выйти из программы", AutoSize = true, MinimumSize = new Size(160, 30) };
-            exitButton.Click += (_, _) => ExitApplication();
-
-            var clearButton = new Button { Text = "Очистить журнал", AutoSize = true, MinimumSize = new Size(140, 30) };
-            clearButton.Click += (_, _) =>
-            {
-                _writer?.Drain();
-                _logBox.Clear();
-            };
-
-            var adaptersButton = new Button { Text = "Показать адаптеры", AutoSize = true, MinimumSize = new Size(150, 30) };
-            adaptersButton.Click += (_, _) => ShowAdaptersDialog();
-
-            buttonPanel.Controls.Add(exitButton);
-            buttonPanel.Controls.Add(clearButton);
-            buttonPanel.Controls.Add(adaptersButton);
-            root.Controls.Add(buttonPanel, 0, 2);
 
             Controls.Add(root);
         }
@@ -660,8 +624,7 @@ namespace RdpMonitorApp
                 {
                     _blockedGrid.Rows.Add(
                         block.Ip,
-                        block.BlockedUntilUtc.ToLocalTime().ToString("dd.MM.yyyy HH:mm:ss"),
-                        "");
+                        block.BlockedUntilUtc.ToLocalTime().ToString("dd.MM.yyyy HH:mm:ss"));
                 }
             }
             finally
@@ -672,15 +635,22 @@ namespace RdpMonitorApp
             _blockedTab.Text = $"Заблокированные IP ({blocks.Count})";
         }
 
-        private void BlockedGrid_CellContentClick(object? sender, DataGridViewCellEventArgs e)
+        private void BlockedGrid_CellDoubleClick(object? sender, DataGridViewCellEventArgs e)
         {
             if (e.RowIndex < 0 || e.ColumnIndex < 0 || _firewallBlocker == null)
-                return;
-            if (_blockedGrid.Columns[e.ColumnIndex].Name != "unblock")
                 return;
 
             string? ip = _blockedGrid.Rows[e.RowIndex].Cells["ip"].Value?.ToString();
             if (string.IsNullOrEmpty(ip))
+                return;
+
+            var answer = MessageBox.Show(
+                this,
+                $"Разблокировать IP {ip} в Windows Firewall?",
+                "Разблокировка",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Question);
+            if (answer != DialogResult.Yes)
                 return;
 
             if (!_firewallBlocker.UnblockIp(ip, out string error))
