@@ -37,6 +37,7 @@ namespace RdpMonitorApp
         private bool _closing;
         private bool _exitRequested;
         private bool _trayHintShown;
+        private bool _blockCleanupInProgress;
         private string? _firewallWarning;
 
         public MainForm()
@@ -55,7 +56,27 @@ namespace RdpMonitorApp
             _statsTimer.Interval = 2000;
             _statsTimer.Tick += (_, _) => UpdateStatistics();
             _blockTimer.Interval = 15_000;
-            _blockTimer.Tick += (_, _) => _firewallBlocker?.RemoveExpiredBlocks();
+            _blockTimer.Tick += async (_, _) =>
+            {
+                if (_blockCleanupInProgress || _firewallBlocker == null)
+                    return;
+
+                _blockCleanupInProgress = true;
+                FirewallBlocker blocker = _firewallBlocker;
+                try
+                {
+                    // Снятие правил вызывает PowerShell; не блокируем UI-поток.
+                    await Task.Run(blocker.RemoveExpiredBlocks);
+                }
+                catch (Exception ex)
+                {
+                    Console.Error.WriteLine($"Ошибка снятия истёкших блокировок: {ex.Message}");
+                }
+                finally
+                {
+                    _blockCleanupInProgress = false;
+                }
+            };
 
             Load += MainForm_Load;
             FormClosing += MainForm_FormClosing;

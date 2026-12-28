@@ -27,21 +27,35 @@ namespace RdpMonitorApp
         public const int MaxActiveBlocks = 1_000;
 
         private const string RulePrefix = "RdpConrol_Block_";
-        private const string BlockIpVariable = "RDP_CONROL_BLOCK_IP";
-        private const string RuleNameVariable = "RDP_CONROL_FIREWALL_RULE";
-        private const int PowerShellTimeoutMs = 15_000;
         private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
         private static readonly JsonSerializerOptions HealthJsonOptions = new() { PropertyNameCaseInsensitive = true };
 
         private readonly object _lock = new();
+
+        // Все операции, меняющие правила Windows Firewall, должны выполняться
+        // последовательно: иначе устаревание правила может удалить только что продлённую блокировку.
+        private readonly object _firewallOperationLock = new();
+        private readonly IFirewallRuleOperations _rules;
+        private readonly Func<FirewallHealth> _healthProvider;
         private readonly string _stateFile;
         private readonly List<BlockedIpInfo> _blocks = new();
 
         public event Action? BlocksChanged;
 
         public FirewallBlocker(string? stateFile = null)
+            : this(stateFile, new PowerShellFirewallRuleOperations())
         {
+        }
+
+        internal FirewallBlocker(
+            string? stateFile,
+            IFirewallRuleOperations rules,
+            Func<FirewallHealth>? healthProvider = null)
+        {
+            ArgumentNullException.ThrowIfNull(rules);
             _stateFile = string.IsNullOrWhiteSpace(stateFile) ? DefaultStateFile : stateFile;
+            _rules = rules;
+            _healthProvider = healthProvider ?? GetFirewallHealth;
             LoadState();
         }
 
@@ -168,61 +182,64 @@ namespace RdpMonitorApp
                 return false;
             }
 
-            string ruleName;
-            DateTime newUntil;
-            bool existed;
-            lock (_lock)
+            lock (_firewallOperationLock)
             {
-                var now = DateTime.UtcNow;
-                var existing = _blocks.FirstOrDefault(b => b.Ip.Equals(normalized, StringComparison.OrdinalIgnoreCase));
-                existed = existing != null;
-                if (existing == null && _blocks.Count(b => b.BlockedUntilUtc > now) >= MaxActiveBlocks)
+                string ruleName;
+                DateTime newUntil;
+                bool existed;
+                lock (_lock)
                 {
-                    error = $"Достигнут лимит активных блокировок IP ({MaxActiveBlocks}). " +
-                            "Новые IP не добавляются, пока не истекут или не будут сняты старые блокировки.";
-                    return false;
-                }
-
-                ruleName = existing?.RuleName ?? BuildRuleName(normalized);
-                newUntil = now.Add(duration);
-                if (existing != null && existing.BlockedUntilUtc > newUntil)
-                    newUntil = existing.BlockedUntilUtc;
-            }
-
-            var health = GetFirewallHealth();
-            if (!health.IsEffective)
-            {
-                error = $"Windows Firewall не применяет локальные правила: {health.Summary}";
-                return false;
-            }
-
-            // Для уже активной блокировки не удаляем и не пересоздаём правило:
-            // достаточно продлить срок. Правило пересоздаётся только если оно пропало или повреждено.
-            if (!existed || !IsRuleValid(normalized, ruleName))
-            {
-                if (!EnsureRule(normalized, ruleName, out error))
-                    return false;
-            }
-
-            lock (_lock)
-            {
-                var existing = _blocks.FirstOrDefault(b => b.Ip.Equals(normalized, StringComparison.OrdinalIgnoreCase));
-                if (existing == null)
-                {
-                    _blocks.Add(new BlockedIpInfo
+                    var now = DateTime.UtcNow;
+                    var existing = _blocks.FirstOrDefault(b => b.Ip.Equals(normalized, StringComparison.OrdinalIgnoreCase));
+                    existed = existing != null;
+                    if (existing == null && _blocks.Count(b => b.BlockedUntilUtc > now) >= MaxActiveBlocks)
                     {
-                        Ip = normalized,
-                        RuleName = ruleName,
-                        BlockedUntilUtc = newUntil
-                    });
-                }
-                else
-                {
-                    existing.RuleName = ruleName;
-                    existing.BlockedUntilUtc = newUntil;
+                        error = $"Достигнут лимит активных блокировок IP ({MaxActiveBlocks}). " +
+                                "Новые IP не добавляются, пока не истекут или не будут сняты старые блокировки.";
+                        return false;
+                    }
+
+                    ruleName = existing?.RuleName ?? BuildRuleName(normalized);
+                    newUntil = now.Add(duration);
+                    if (existing != null && existing.BlockedUntilUtc > newUntil)
+                        newUntil = existing.BlockedUntilUtc;
                 }
 
-                SaveStateLocked();
+                var health = _healthProvider();
+                if (!health.IsEffective)
+                {
+                    error = $"Windows Firewall не применяет локальные правила: {health.Summary}";
+                    return false;
+                }
+
+                // Для уже активной блокировки не удаляем и не пересоздаём правило:
+                // достаточно продлить срок. Правило пересоздаётся только если оно пропало или повреждено.
+                if (!existed || !_rules.IsRuleValid(normalized, ruleName))
+                {
+                    if (!_rules.EnsureRule(normalized, ruleName, out error))
+                        return false;
+                }
+
+                lock (_lock)
+                {
+                    var existing = _blocks.FirstOrDefault(b => b.Ip.Equals(normalized, StringComparison.OrdinalIgnoreCase));
+                    if (existing == null)
+                    {
+                        _blocks.Add(new BlockedIpInfo
+                        {
+                            Ip = normalized,
+                            RuleName = ruleName,
+                            BlockedUntilUtc = newUntil
+                        });
+                    }
+                    else
+                    {
+                        existing.RuleName = ruleName;
+                        existing.BlockedUntilUtc = newUntil;
+                    }
+
+                    SaveStateLocked();
+                }
             }
 
             RaiseBlocksChanged();
@@ -239,22 +256,25 @@ namespace RdpMonitorApp
                 return false;
             }
 
-            string ruleName;
-            lock (_lock)
+            bool changed = false;
+            lock (_firewallOperationLock)
             {
-                ruleName = _blocks.FirstOrDefault(b => b.Ip.Equals(normalized, StringComparison.OrdinalIgnoreCase))?.RuleName
-                           ?? BuildRuleName(normalized);
-            }
+                string ruleName;
+                lock (_lock)
+                {
+                    ruleName = _blocks.FirstOrDefault(b => b.Ip.Equals(normalized, StringComparison.OrdinalIgnoreCase))?.RuleName
+                               ?? BuildRuleName(normalized);
+                }
 
-            if (!RemoveRule(ruleName, out error))
-                return false;
+                if (!_rules.RemoveRule(ruleName, out error))
+                    return false;
 
-            bool changed;
-            lock (_lock)
-            {
-                changed = _blocks.RemoveAll(b => b.Ip.Equals(normalized, StringComparison.OrdinalIgnoreCase)) > 0;
-                if (changed)
-                    SaveStateLocked();
+                lock (_lock)
+                {
+                    changed = _blocks.RemoveAll(b => b.Ip.Equals(normalized, StringComparison.OrdinalIgnoreCase)) > 0;
+                    if (changed)
+                        SaveStateLocked();
+                }
             }
 
             if (changed)
@@ -265,39 +285,54 @@ namespace RdpMonitorApp
 
         public int RemoveExpiredBlocks()
         {
-            var now = DateTime.UtcNow;
-            List<BlockedIpInfo> expired;
-            lock (_lock)
-            {
-                expired = _blocks.Where(b => b.BlockedUntilUtc <= now).ToList();
-            }
-
-            if (expired.Count == 0)
-                return 0;
-
             int removed = 0;
-            foreach (var block in expired)
+            lock (_firewallOperationLock)
             {
-                if (RemoveRule(block.RuleName, out string error))
+                var now = DateTime.UtcNow;
+                List<BlockedIpInfo> expired;
+                lock (_lock)
                 {
+                    expired = _blocks.Where(b => b.BlockedUntilUtc <= now).ToList();
+                }
+
+                if (expired.Count == 0)
+                    return 0;
+
+                foreach (var block in expired)
+                {
+                    // Повторно проверяем под блокировкой: блокировка могла быть продлена
+                    // или снята до того, как мы получили право на операцию с правилом.
                     lock (_lock)
                     {
-                        if (_blocks.RemoveAll(b => b.RuleName.Equals(block.RuleName, StringComparison.OrdinalIgnoreCase)) > 0)
-                            removed++;
+                        var current = _blocks.FirstOrDefault(b =>
+                            b.RuleName.Equals(block.RuleName, StringComparison.OrdinalIgnoreCase));
+                        if (current == null || current.BlockedUntilUtc > now)
+                            continue;
+                    }
+
+                    if (_rules.RemoveRule(block.RuleName, out string error))
+                    {
+                        lock (_lock)
+                        {
+                            if (_blocks.RemoveAll(b => b.RuleName.Equals(block.RuleName, StringComparison.OrdinalIgnoreCase)) > 0)
+                                removed++;
+                        }
+                    }
+                    else
+                    {
+                        Console.WriteLine($"Не удалось снять истёкшую блокировку {block.Ip}: {error}");
                     }
                 }
-                else
+
+                if (removed > 0)
                 {
-                    Console.WriteLine($"Не удалось снять истёкшую блокировку {block.Ip}: {error}");
+                    lock (_lock)
+                        SaveStateLocked();
                 }
             }
 
             if (removed > 0)
-            {
-                lock (_lock)
-                    SaveStateLocked();
                 RaiseBlocksChanged();
-            }
 
             return removed;
         }
@@ -310,56 +345,54 @@ namespace RdpMonitorApp
         public bool CleanupOnStartup(out string error)
         {
             error = "";
-            var now = DateTime.UtcNow;
-            List<BlockedIpInfo> active;
+            bool success = true;
+            int activeCount = 0;
             int dropped = 0;
-            lock (_lock)
+
+            lock (_firewallOperationLock)
             {
-                _blocks.RemoveAll(b => b.BlockedUntilUtc <= now);
-                if (_blocks.Count > MaxActiveBlocks)
+                var now = DateTime.UtcNow;
+                List<BlockedIpInfo> active;
+                lock (_lock)
                 {
-                    var kept = _blocks
-                        .OrderBy(b => b.BlockedUntilUtc)
-                        .Take(MaxActiveBlocks)
-                        .ToList();
-                    dropped = _blocks.Count - kept.Count;
-                    _blocks.Clear();
-                    _blocks.AddRange(kept);
+                    _blocks.RemoveAll(b => b.BlockedUntilUtc <= now);
+                    if (_blocks.Count > MaxActiveBlocks)
+                    {
+                        var kept = _blocks
+                            .OrderBy(b => b.BlockedUntilUtc)
+                            .Take(MaxActiveBlocks)
+                            .ToList();
+                        dropped = _blocks.Count - kept.Count;
+                        _blocks.Clear();
+                        _blocks.AddRange(kept);
+                    }
+
+                    SaveStateLocked();
+                    active = _blocks.Select(Clone).ToList();
                 }
 
-                SaveStateLocked();
-                active = _blocks.Select(Clone).ToList();
+                if (!_rules.RemoveAllRules(out string cleanupError))
+                {
+                    success = false;
+                    error = cleanupError;
+                }
+
+                foreach (var block in active)
+                {
+                    if (!_rules.EnsureRule(block.Ip, block.RuleName, out string ruleError))
+                    {
+                        success = false;
+                        error = string.IsNullOrEmpty(error) ? ruleError : $"{error}; {block.Ip}: {ruleError}";
+                    }
+                }
+
+                activeCount = active.Count;
             }
 
             if (dropped > 0)
                 Console.WriteLine($"Активных блокировок было больше лимита {MaxActiveBlocks}; лишние {dropped} удалены.");
 
-            const string removeAllScript = """
-                $ErrorActionPreference = 'Stop'
-                $rules = @(Get-NetFirewallRule -Name 'RdpConrol_Block_*' -ErrorAction SilentlyContinue)
-                if ($rules.Count -gt 0) {
-                    $rules | Remove-NetFirewallRule -ErrorAction SilentlyContinue
-                }
-                exit 0
-                """;
-
-            bool success = true;
-            if (!PowerShellRunner.TryRun(removeAllScript, out _, out string cleanupError, PowerShellTimeoutMs))
-            {
-                success = false;
-                error = cleanupError;
-            }
-
-            foreach (var block in active)
-            {
-                if (!EnsureRule(block.Ip, block.RuleName, out string ruleError))
-                {
-                    success = false;
-                    error = string.IsNullOrEmpty(error) ? ruleError : $"{error}; {block.Ip}: {ruleError}";
-                }
-            }
-
-            if (active.Count > 0)
+            if (activeCount > 0)
                 RaiseBlocksChanged();
 
             return success;
@@ -377,98 +410,6 @@ namespace RdpMonitorApp
             string sanitized = new string(ip.Select(ch =>
                 char.IsLetterOrDigit(ch) || ch == '.' || ch == '-' ? ch : '_').ToArray());
             return RulePrefix + sanitized;
-        }
-
-        private static bool EnsureRule(string ip, string ruleName, out string error)
-        {
-            const string script = """
-                $ErrorActionPreference = 'Stop'
-                $name = $env:RDP_CONROL_FIREWALL_RULE
-                $ip = $env:RDP_CONROL_BLOCK_IP
-                $existing = @(Get-NetFirewallRule -Name $name -ErrorAction SilentlyContinue)
-                if ($existing.Count -gt 0) {
-                    $existing | Remove-NetFirewallRule -ErrorAction SilentlyContinue
-                }
-                New-NetFirewallRule -Name $name -DisplayName "RdpConrol Block $ip" `
-                    -Description "Temporary block created by RdpConrol" `
-                    -Direction Inbound -Action Block -RemoteAddress $ip -Profile Any -Enabled True | Out-Null
-                $rule = Get-NetFirewallRule -Name $name -ErrorAction Stop
-                if (-not $rule.Enabled -or [string]$rule.Action -ne 'Block' -or [string]$rule.Direction -ne 'Inbound') {
-                    throw "Созданное правило Windows Firewall неактивно или имеет неверные параметры."
-                }
-                $remote = @($rule | Get-NetFirewallAddressFilter | Select-Object -ExpandProperty RemoteAddress)
-                if ($remote -notcontains $ip) {
-                    throw "Созданное правило Windows Firewall не содержит удалённый адрес $ip."
-                }
-                exit 0
-                """;
-
-            var environment = new Dictionary<string, string>
-            {
-                [BlockIpVariable] = ip,
-                [RuleNameVariable] = ruleName
-            };
-
-            if (!PowerShellRunner.TryRunWithEnvironment(script, environment, out _, out error, PowerShellTimeoutMs))
-            {
-                if (string.IsNullOrEmpty(error))
-                    error = "не удалось создать правило Windows Firewall";
-                return false;
-            }
-
-            error = "";
-            return true;
-        }
-
-        private static bool IsRuleValid(string ip, string ruleName)
-        {
-            const string script = """
-                $ErrorActionPreference = 'Stop'
-                $name = $env:RDP_CONROL_FIREWALL_RULE
-                $ip = $env:RDP_CONROL_BLOCK_IP
-                $rule = Get-NetFirewallRule -Name $name -ErrorAction SilentlyContinue
-                if ($null -eq $rule) { exit 2 }
-                if (-not $rule.Enabled -or [string]$rule.Action -ne 'Block' -or [string]$rule.Direction -ne 'Inbound') { exit 3 }
-                $remote = @($rule | Get-NetFirewallAddressFilter | Select-Object -ExpandProperty RemoteAddress)
-                if ($remote -notcontains $ip) { exit 4 }
-                exit 0
-                """;
-
-            var environment = new Dictionary<string, string>
-            {
-                [BlockIpVariable] = ip,
-                [RuleNameVariable] = ruleName
-            };
-
-            return PowerShellRunner.TryRunWithEnvironment(script, environment, out _, out _, PowerShellTimeoutMs);
-        }
-
-        private static bool RemoveRule(string ruleName, out string error)
-        {
-            const string script = """
-                $ErrorActionPreference = 'Stop'
-                $name = $env:RDP_CONROL_FIREWALL_RULE
-                $rules = @(Get-NetFirewallRule -Name $name -ErrorAction SilentlyContinue)
-                if ($rules.Count -gt 0) {
-                    $rules | Remove-NetFirewallRule -ErrorAction SilentlyContinue
-                }
-                exit 0
-                """;
-
-            var environment = new Dictionary<string, string>
-            {
-                [RuleNameVariable] = ruleName
-            };
-
-            if (!PowerShellRunner.TryRunWithEnvironment(script, environment, out _, out error, PowerShellTimeoutMs))
-            {
-                if (string.IsNullOrEmpty(error))
-                    error = "не удалось удалить правило Windows Firewall";
-                return false;
-            }
-
-            error = "";
-            return true;
         }
 
         private static Dictionary<string, FirewallProfileState> ParseProfiles(string? raw)

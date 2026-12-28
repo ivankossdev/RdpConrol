@@ -29,15 +29,33 @@ namespace RdpMonitorApp
                 return 1;
             }
 
-            using var mutex = new Mutex(true, @"Local\RdpConrol.SingleInstance", out bool createdNew);
-            if (!createdNew)
+            // Global\ защищает от второго экземпляра во всех сессиях Windows
+            // (в отличие от Local\, который действует только в пределах текущей сессии).
+            Mutex mutex;
+            bool createdNew;
+            try
             {
-                MessageBox.Show("RdpConrol уже запущен.", "RDP Monitor",
-                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+                mutex = new Mutex(true, @"Global\RdpConrol.SingleInstance", out createdNew);
+            }
+            catch (UnauthorizedAccessException)
+            {
+                MessageBox.Show("RdpConrol уже запущен или существующий экземпляр недоступен.",
+                    "RDP Monitor", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return 0;
             }
 
-            Application.Run(new MainForm());
+            using (mutex)
+            {
+                if (!createdNew)
+                {
+                    MessageBox.Show("RdpConrol уже запущен.", "RDP Monitor",
+                        MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    return 0;
+                }
+
+                Application.Run(new MainForm());
+            }
+
             return 0;
         }
 

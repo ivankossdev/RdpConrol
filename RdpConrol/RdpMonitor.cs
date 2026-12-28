@@ -1,24 +1,29 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics.Eventing.Reader;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace RdpMonitorApp
 {
     public class RdpMonitor : IDisposable
     {
-        private readonly EventLogWatcher _watcher;
+        private readonly EventLogWatcher? _watcher;
         private readonly FailCounter _failCounter;
         private readonly RdpActionType _actionType;
         private readonly string _networkAdapterName;
         private readonly int _shutdownDelay;
         private readonly int _blockDurationMinutes;
         private readonly int _successAlertWindowMinutes;
-        private readonly FirewallBlocker _firewallBlocker;
+        private readonly IRdpSystemActions _actions;
         private readonly string? _localIpAddress;
         private readonly EventLogger? _logger;
         private readonly HashSet<int> _failureLogonTypes;
         private readonly HashSet<int> _successLogonTypes;
         private readonly object _actionLock = new();
+        private readonly BlockingCollection<Action> _actionQueue = new();
+        private readonly Task _actionWorker;
         private volatile bool _networkDisabled;
         private bool _shutdownScheduled;
         private bool _disposed;
@@ -26,8 +31,18 @@ namespace RdpMonitorApp
         public event Action<string>? AlertRaised;
 
         public RdpMonitor(AppSettings settings, EventLogger? logger = null, FirewallBlocker? firewallBlocker = null)
+            : this(settings, logger, new RdpSystemActions(firewallBlocker ?? new FirewallBlocker()), attachWatcher: true)
+        {
+        }
+
+        internal RdpMonitor(
+            AppSettings settings,
+            EventLogger? logger,
+            IRdpSystemActions systemActions,
+            bool attachWatcher)
         {
             ArgumentNullException.ThrowIfNull(settings);
+            ArgumentNullException.ThrowIfNull(systemActions);
             var cfg = settings.RdpMonitor;
 
             if (!AppSettings.TryParseActionType(cfg.ActionType, out _actionType))
@@ -42,13 +57,13 @@ namespace RdpMonitorApp
             _shutdownDelay = cfg.ShutdownDelaySeconds;
             _blockDurationMinutes = Math.Clamp(cfg.BlockDurationMinutes, 1, 525600);
             _successAlertWindowMinutes = Math.Clamp(cfg.SuccessAlertWindowMinutes, 1, 525600);
-            _firewallBlocker = firewallBlocker ?? new FirewallBlocker();
+            _actions = systemActions;
             _logger = logger;
             _failureLogonTypes = new HashSet<int>(cfg.FailureLogonTypes ?? new[] { 3, 10 });
             _successLogonTypes = new HashSet<int>(cfg.SuccessLogonTypes ?? new[] { 2, 7, 10, 11 });
             _localIpAddress = NetworkAdapterHelper.GetAdapterIpAddress(_networkAdapterName);
 
-            _networkDisabled = MonitorStateStore.IsNetworkDisabled();
+            _networkDisabled = _actions.IsNetworkDisabled;
             if (_networkDisabled)
             {
                 Console.WriteLine("Обнаружено сохранённое состояние: сеть была отключена. " +
@@ -58,16 +73,30 @@ namespace RdpMonitorApp
 
             _failCounter = new FailCounter(cfg.FailThreshold, cfg.WindowMinutes, cfg.WhiteList, _successAlertWindowMinutes);
 
-            string query = "*[System[(EventID=4625 or EventID=4624)]]";
-            var eventQuery = new EventLogQuery("Security", PathType.LogName, query)
+            if (attachWatcher)
             {
-                ReverseDirection = false
-            };
-            _watcher = new EventLogWatcher(eventQuery);
-            _watcher.EventRecordWritten += OnEventRecordWritten;
+                string query = "*[System[(EventID=4625 or EventID=4624)]]";
+                var eventQuery = new EventLogQuery("Security", PathType.LogName, query)
+                {
+                    ReverseDirection = false
+                };
+                var watcher = new EventLogWatcher(eventQuery);
+                watcher.EventRecordWritten += OnEventRecordWritten;
+                _watcher = watcher;
+            }
+
+            _actionWorker = Task.Factory.StartNew(
+                ProcessActionQueue,
+                CancellationToken.None,
+                TaskCreationOptions.LongRunning,
+                TaskScheduler.Default);
         }
 
-        public void Start() => _watcher.Enabled = true;
+        public void Start()
+        {
+            if (_watcher != null)
+                _watcher.Enabled = true;
+        }
 
         public bool IsNetworkDisabled => _networkDisabled;
 
@@ -80,6 +109,9 @@ namespace RdpMonitorApp
         public void Stop()
         {
             if (_disposed)
+                return;
+
+            if (_watcher == null)
                 return;
 
             try
@@ -113,43 +145,56 @@ namespace RdpMonitorApp
                     return;
 
                 var data = EventLogParser.GetEventData(record);
-                string ip = GetClientIp(data);
-                string user = FormatAccount(
-                    GetValue(data, "TargetUserName"),
-                    GetValue(data, "TargetDomainName"));
-                string workstation = GetValue(data, "WorkstationName");
-
-                if (!int.TryParse(GetValue(data, "LogonType"), out int logonType))
-                    return;
-
-                if (eventId == 4624)
-                {
-                    if (_successLogonTypes.Contains(logonType))
-                        HandleSuccess(user, ip, workstation, logonType);
-                    else if (logonType == 3)
-                        HandleNetworkSuccess(user, ip, workstation, logonType);
-                }
-                else
-                {
-                    string reason = LogonFailureReason.Describe(
-                        GetValue(data, "Status"),
-                        GetValue(data, "SubStatus"));
-                    HandleFailure(
-                        user,
-                        ip,
-                        workstation,
-                        logonType,
-                        reason,
-                        GetValue(data, "AuthenticationPackageName"),
-                        GetValue(data, "LogonProcessName"),
-                        GetValue(data, "ProcessName"));
-                }
+                ProcessEventData(eventId, data);
             }
             catch (Exception ex)
             {
                 string message = $"Ошибка обработки события: {ex.Message}";
                 Console.Error.WriteLine(message);
                 _logger?.Log(message);
+            }
+        }
+
+        /// <summary>
+        /// Обрабатывает уже разобранные поля события. Вызывается из обработчика
+        /// EventLogWatcher и используется в тестах без подключения к журналу Security.
+        /// </summary>
+        internal void ProcessEventData(long eventId, IReadOnlyDictionary<string, string> data)
+        {
+            ArgumentNullException.ThrowIfNull(data);
+            if (eventId != 4624 && eventId != 4625)
+                return;
+
+            string ip = GetClientIp(data);
+            string user = FormatAccount(
+                GetValue(data, "TargetUserName"),
+                GetValue(data, "TargetDomainName"));
+            string workstation = GetValue(data, "WorkstationName");
+
+            if (!int.TryParse(GetValue(data, "LogonType"), out int logonType))
+                return;
+
+            if (eventId == 4624)
+            {
+                if (_successLogonTypes.Contains(logonType))
+                    HandleSuccess(user, ip, workstation, logonType);
+                else if (logonType == 3)
+                    HandleNetworkSuccess(user, ip, workstation, logonType);
+            }
+            else
+            {
+                string reason = LogonFailureReason.Describe(
+                    GetValue(data, "Status"),
+                    GetValue(data, "SubStatus"));
+                HandleFailure(
+                    user,
+                    ip,
+                    workstation,
+                    logonType,
+                    reason,
+                    GetValue(data, "AuthenticationPackageName"),
+                    GetValue(data, "LogonProcessName"),
+                    GetValue(data, "ProcessName"));
             }
         }
 
@@ -193,8 +238,9 @@ namespace RdpMonitorApp
 
             _failCounter.ResetForIp(ip);
 
-            if (_networkDisabled)
-                RestoreNetwork(user, ip);
+            // Восстановление выполняем в очереди: сеть могло отключить действие,
+            // которое ещё не успело выполниться, поэтому проверять состояние здесь рано.
+            EnqueueAction(() => RestoreNetwork(user, ip));
 
             if (alert != null)
                 RaiseAlert(alert);
@@ -236,7 +282,7 @@ namespace RdpMonitorApp
             LogFailure(user, ip, workstation, logonType.ToString(), reason, authPackage, logonProcess, processName);
 
             if (_failCounter.RegisterFail(ip, user, reason))
-                HandleThresholdReached(ip);
+                EnqueueAction(() => HandleThresholdReached(ip));
         }
 
         private void HandleThresholdReached(string ip)
@@ -254,10 +300,10 @@ namespace RdpMonitorApp
                     {
                         Console.WriteLine("Сеть уже отключена, повторное действие не выполняется.");
                     }
-                    else if (ShutdownHelper.DisableNetwork(_networkAdapterName))
+                    else if (_actions.DisableNetwork(_networkAdapterName))
                     {
                         _networkDisabled = true;
-                        MonitorStateStore.SetNetworkDisabled(true);
+                        _actions.SetNetworkDisabled(true);
                         alert = $"IP {ip}: сработала защита, сетевой адаптер отключён.";
                     }
                     else
@@ -276,7 +322,7 @@ namespace RdpMonitorApp
                     }
                     else
                     {
-                        _shutdownScheduled = ShutdownHelper.Shutdown(_shutdownDelay);
+                        _shutdownScheduled = _actions.Shutdown(_shutdownDelay);
                         if (_shutdownScheduled)
                         {
                             alert = $"IP {ip}: сработала защита, выключение запланировано через {_shutdownDelay} сек.";
@@ -296,7 +342,7 @@ namespace RdpMonitorApp
                         _logger?.Log("Локальный адрес нельзя заблокировать в Windows Firewall; действие пропущено.");
                         alert = $"IP {ip}: локальный адрес нельзя заблокировать в Windows Firewall.";
                     }
-                    else if (_firewallBlocker.BlockIp(ip, TimeSpan.FromMinutes(_blockDurationMinutes), out string blockError))
+                    else if (_actions.BlockIp(ip, TimeSpan.FromMinutes(_blockDurationMinutes), out string blockError))
                     {
                         Console.WriteLine($"⛔ IP {ip} заблокирован в Windows Firewall на {_blockDurationMinutes} мин.");
                         _logger?.Log($"⛔ IP {ip} заблокирован в Windows Firewall на {_blockDurationMinutes} мин.");
@@ -333,6 +379,38 @@ namespace RdpMonitorApp
             }
         }
 
+        private void EnqueueAction(Action action)
+        {
+            if (_disposed)
+                return;
+
+            try
+            {
+                _actionQueue.Add(action);
+            }
+            catch (InvalidOperationException)
+            {
+                // Очередь уже завершается или освобождена (идёт остановка монитора).
+            }
+        }
+
+        private void ProcessActionQueue()
+        {
+            foreach (Action action in _actionQueue.GetConsumingEnumerable())
+            {
+                try
+                {
+                    action();
+                }
+                catch (Exception ex)
+                {
+                    string message = $"Ошибка выполнения защитного действия: {ex.Message}";
+                    Console.Error.WriteLine(message);
+                    _logger?.Log(message);
+                }
+            }
+        }
+
         private void RestoreNetwork(string user, string ip)
         {
             lock (_actionLock)
@@ -343,11 +421,11 @@ namespace RdpMonitorApp
                 Console.WriteLine($"🔄 Обнаружен успешный интерактивный вход ({ip}) – восстанавливаем сеть.");
                 _logger?.Log($"🔄 Восстановление сети после успешного входа (пользователь {user}, IP {ip})");
 
-                bool success = ShutdownHelper.EnableNetwork(_networkAdapterName);
+                bool success = _actions.EnableNetwork(_networkAdapterName);
                 if (success)
                 {
                     _networkDisabled = false;
-                    MonitorStateStore.SetNetworkDisabled(false);
+                    _actions.SetNetworkDisabled(false);
                     _logger?.Log("✅ Сеть восстановлена.");
                 }
                 else
@@ -390,8 +468,31 @@ namespace RdpMonitorApp
                 return;
 
             _disposed = true;
-            _watcher.EventRecordWritten -= OnEventRecordWritten;
-            _watcher.Dispose();
+
+            if (_watcher != null)
+            {
+                _watcher.EventRecordWritten -= OnEventRecordWritten;
+                _watcher.Dispose();
+            }
+
+            _actionQueue.CompleteAdding();
+
+            // Даём текущему защитному действию завершиться, но не блокируем
+            // закрытие приложения дольше разумного времени.
+            bool workerCompleted = false;
+            try
+            {
+                workerCompleted = _actionWorker.Wait(TimeSpan.FromSeconds(30));
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"Ошибка ожидания защитных действий: {ex.Message}");
+            }
+
+            // Если обработчик всё ещё выполняет действие, не освобождаем очередь:
+            // иначе он получит ObjectDisposedException, завершив текущую операцию.
+            if (workerCompleted)
+                _actionQueue.Dispose();
         }
     }
 }
