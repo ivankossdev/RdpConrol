@@ -12,7 +12,9 @@ namespace RdpMonitorApp
     {
         private readonly RichTextBox _logBox = new();
         private readonly DataGridView _statsGrid = new();
+        private readonly DataGridView _userStatsGrid = new();
         private readonly DataGridView _blockedGrid = new();
+        private readonly TabPage _userStatsTab = new("Логины (0)");
         private readonly TabPage _blockedTab = new("Заблокированные IP (0)");
         private readonly Label _statusLabel = new();
         private readonly SplitContainer _split = new();
@@ -137,6 +139,65 @@ namespace RdpMonitorApp
             var statsTab = new TabPage("Неудачные попытки") { Padding = new Padding(4) };
             statsTab.Controls.Add(statsGroup);
 
+            _userStatsTab.Padding = new Padding(4);
+            var userStatsGroup = new GroupBox
+            {
+                Text = "Неудачные попытки по логинам",
+                Dock = DockStyle.Fill,
+                Padding = new Padding(6)
+            };
+            _userStatsGrid.Dock = DockStyle.Fill;
+            _userStatsGrid.ReadOnly = true;
+            _userStatsGrid.AllowUserToAddRows = false;
+            _userStatsGrid.AllowUserToDeleteRows = false;
+            _userStatsGrid.AllowUserToResizeRows = false;
+            _userStatsGrid.RowHeadersVisible = false;
+            _userStatsGrid.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
+            _userStatsGrid.MultiSelect = false;
+            _userStatsGrid.AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill;
+            _userStatsGrid.AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.AllCells;
+            _userStatsGrid.BackgroundColor = SystemColors.Window;
+            _userStatsGrid.BorderStyle = BorderStyle.None;
+            _userStatsGrid.Columns.Add(new DataGridViewTextBoxColumn
+            {
+                Name = "user",
+                HeaderText = "Пользователь",
+                ReadOnly = true,
+                FillWeight = 30f
+            });
+            _userStatsGrid.Columns.Add(new DataGridViewTextBoxColumn
+            {
+                Name = "ip",
+                HeaderText = "IP-адрес",
+                ReadOnly = true,
+                FillWeight = 22f
+            });
+            _userStatsGrid.Columns.Add(new DataGridViewTextBoxColumn
+            {
+                Name = "count",
+                HeaderText = "Попыток",
+                ReadOnly = true,
+                FillWeight = 10f
+            });
+            _userStatsGrid.Columns.Add(new DataGridViewTextBoxColumn
+            {
+                Name = "last",
+                HeaderText = "Последняя попытка",
+                ReadOnly = true,
+                FillWeight = 16f
+            });
+            var reasonColumn = new DataGridViewTextBoxColumn
+            {
+                Name = "reason",
+                HeaderText = "Причина",
+                ReadOnly = true,
+                FillWeight = 38f
+            };
+            reasonColumn.DefaultCellStyle.WrapMode = DataGridViewTriState.True;
+            _userStatsGrid.Columns.Add(reasonColumn);
+            userStatsGroup.Controls.Add(_userStatsGrid);
+            _userStatsTab.Controls.Add(userStatsGroup);
+
             _blockedTab.Padding = new Padding(4);
             var blockedGroup = new GroupBox
             {
@@ -181,6 +242,7 @@ namespace RdpMonitorApp
             _blockedTab.Controls.Add(blockedGroup);
 
             tabs.TabPages.Add(statsTab);
+            tabs.TabPages.Add(_userStatsTab);
             tabs.TabPages.Add(_blockedTab);
             _split.Panel2.Controls.Add(tabs);
 
@@ -501,6 +563,28 @@ namespace RdpMonitorApp
                 _statsGrid.ResumeLayout();
             }
 
+            var userStats = _monitor.GetUserStatistics();
+            _userStatsGrid.SuspendLayout();
+            try
+            {
+                _userStatsGrid.Rows.Clear();
+                foreach (var stat in userStats)
+                {
+                    _userStatsGrid.Rows.Add(
+                        stat.User,
+                        stat.Ip,
+                        stat.Count,
+                        stat.LastAttempt.ToString("HH:mm:ss"),
+                        stat.Reason);
+                }
+            }
+            finally
+            {
+                _userStatsGrid.ResumeLayout();
+            }
+
+            _userStatsTab.Text = $"Логины ({userStats.Count})";
+
             if (_settings != null)
                 _statusLabel.Text = BuildStatus(_settings);
         }
@@ -545,6 +629,7 @@ namespace RdpMonitorApp
             Console.WriteLine($"Действие при срабатывании: {cfg.ActionType}");
             Console.WriteLine($"Типы неудачных входов: {string.Join(", ", cfg.FailureLogonTypes)}");
             Console.WriteLine($"Типы успешных входов: {string.Join(", ", cfg.SuccessLogonTypes)}");
+            Console.WriteLine($"Окно учёта неудач для оповещения об успешном входе: {cfg.SuccessAlertWindowMinutes} мин.");
 
             if (cfg.ActionType.Equals(nameof(RdpActionType.NetworkDisable), StringComparison.OrdinalIgnoreCase))
             {

@@ -53,6 +53,50 @@ public class FailCounterTests
         Assert.DoesNotContain("9.9.9.9", stats.Keys);
     }
 
+    [Fact]
+    public void RegisterFail_KeepsHistoryAfterThreshold_ForSuccessAlert()
+    {
+        var counter = new FailCounter(2, 5, Array.Empty<string>(), 60);
+
+        Assert.False(counter.RegisterFail("1.2.3.4", "DOMAIN\\alice", "Неверный пароль (0xC000006A)"));
+        Assert.True(counter.RegisterFail("1.2.3.4", "DOMAIN\\alice", "Неверный пароль (0xC000006A)"));
+
+        Assert.Equal(2, counter.GetRecentFailureCount("1.2.3.4"));
+        Assert.Empty(counter.GetStatistics());
+
+        counter.ResetForIp("1.2.3.4");
+        Assert.Equal(0, counter.GetRecentFailureCount("1.2.3.4"));
+    }
+
+    [Fact]
+    public void GetUserStatistics_AggregatesByLoginAndIp()
+    {
+        var counter = new FailCounter(5, 5, Array.Empty<string>());
+
+        counter.RegisterFail("1.2.3.4", "DOMAIN\\alice", "Неверный пароль (0xC000006A)");
+        counter.RegisterFail("1.2.3.4", "DOMAIN\\alice", "Пользователь не существует (0xC0000064)");
+        counter.RegisterFail("1.2.3.4", "bob", "Неверный пароль (0xC000006A)");
+
+        var stats = counter.GetUserStatistics();
+
+        Assert.Equal(2, stats.Count);
+        var alice = stats.Single(s => s.User == "DOMAIN\\alice");
+        Assert.Equal("1.2.3.4", alice.Ip);
+        Assert.Equal(2, alice.Count);
+        Assert.Equal("Пользователь не существует (0xC0000064)", alice.Reason);
+        Assert.Equal(1, stats.Single(s => s.User == "bob").Count);
+
+        counter.ResetForIp("1.2.3.4");
+        Assert.Empty(counter.GetUserStatistics());
+    }
+
+    [Fact]
+    public void Constructor_RejectsInvalidSuccessAlertWindow()
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            new FailCounter(5, 5, Array.Empty<string>(), 0));
+    }
+
     [Theory]
     [InlineData(0, 5)]
     [InlineData(5, 0)]

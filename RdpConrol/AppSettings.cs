@@ -69,6 +69,9 @@ namespace RdpMonitorApp
             if (RdpMonitor.BlockDurationMinutes < 1 || RdpMonitor.BlockDurationMinutes > 525600)
                 errors.Add("RdpMonitor.BlockDurationMinutes должен быть от 1 до 525600 (не более года).");
 
+            if (RdpMonitor.SuccessAlertWindowMinutes < 1 || RdpMonitor.SuccessAlertWindowMinutes > 525600)
+                errors.Add("RdpMonitor.SuccessAlertWindowMinutes должен быть от 1 до 525600 (не более года).");
+
             ValidateLogonTypes(errors, "RdpMonitor.FailureLogonTypes", RdpMonitor.FailureLogonTypes);
             ValidateLogonTypes(errors, "RdpMonitor.SuccessLogonTypes", RdpMonitor.SuccessLogonTypes);
 
@@ -121,6 +124,12 @@ namespace RdpMonitorApp
         public string ActionType { get; set; } = nameof(RdpActionType.FirewallBlock);
         public string NetworkAdapterName { get; set; } = "";
         public int BlockDurationMinutes { get; set; } = 30;
+
+        /// <summary>
+        /// Окно (в минутах), в течение которого неудачные попытки с IP учитываются
+        /// для оповещения об успешном входе после серии неудач.
+        /// </summary>
+        public int SuccessAlertWindowMinutes { get; set; } = 60;
 
         /// <summary>
         /// Типы входа (LogonType), которые считаются неудачными попытками RDP.

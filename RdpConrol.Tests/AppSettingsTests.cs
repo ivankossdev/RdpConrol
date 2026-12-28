@@ -13,6 +13,19 @@ public class AppSettingsTests
         Assert.Empty(settings.Validate());
         Assert.Equal(nameof(RdpActionType.FirewallBlock), settings.RdpMonitor.ActionType);
         Assert.Equal(30, settings.RdpMonitor.BlockDurationMinutes);
+        Assert.Equal(60, settings.RdpMonitor.SuccessAlertWindowMinutes);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    [InlineData(525601)]
+    public void Validate_RejectsInvalidSuccessAlertWindow(int minutes)
+    {
+        var settings = new AppSettings();
+        settings.RdpMonitor.SuccessAlertWindowMinutes = minutes;
+
+        Assert.Contains(settings.Validate(), e => e.Contains("SuccessAlertWindowMinutes"));
     }
 
     [Theory]

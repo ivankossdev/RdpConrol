@@ -12,6 +12,7 @@ namespace RdpMonitorApp
         private readonly string _networkAdapterName;
         private readonly int _shutdownDelay;
         private readonly int _blockDurationMinutes;
+        private readonly int _successAlertWindowMinutes;
         private readonly FirewallBlocker _firewallBlocker;
         private readonly string? _localIpAddress;
         private readonly EventLogger? _logger;
@@ -40,6 +41,7 @@ namespace RdpMonitorApp
             _networkAdapterName = cfg.NetworkAdapterName ?? "";
             _shutdownDelay = cfg.ShutdownDelaySeconds;
             _blockDurationMinutes = Math.Clamp(cfg.BlockDurationMinutes, 1, 525600);
+            _successAlertWindowMinutes = Math.Clamp(cfg.SuccessAlertWindowMinutes, 1, 525600);
             _firewallBlocker = firewallBlocker ?? new FirewallBlocker();
             _logger = logger;
             _failureLogonTypes = new HashSet<int>(cfg.FailureLogonTypes ?? new[] { 3, 10 });
@@ -54,7 +56,7 @@ namespace RdpMonitorApp
                 _logger?.Log("Обнаружено сохранённое состояние: сеть была отключена.");
             }
 
-            _failCounter = new FailCounter(cfg.FailThreshold, cfg.WindowMinutes, cfg.WhiteList);
+            _failCounter = new FailCounter(cfg.FailThreshold, cfg.WindowMinutes, cfg.WhiteList, _successAlertWindowMinutes);
 
             string query = "*[System[(EventID=4625 or EventID=4624)]]";
             var eventQuery = new EventLogQuery("Security", PathType.LogName, query)
@@ -72,6 +74,8 @@ namespace RdpMonitorApp
         public bool IsWhiteListed(string ip) => _failCounter.IsWhiteListed(ip);
 
         public Dictionary<string, (int Count, DateTime LastAttempt)> GetStatistics() => _failCounter.GetStatistics();
+
+        public IReadOnlyList<UserFailureStat> GetUserStatistics() => _failCounter.GetUserStatistics();
 
         public void Stop()
         {
@@ -110,16 +114,33 @@ namespace RdpMonitorApp
 
                 var data = EventLogParser.GetEventData(record);
                 string ip = GetClientIp(data);
-                string user = GetValue(data, "TargetUserName");
+                string user = FormatAccount(
+                    GetValue(data, "TargetUserName"),
+                    GetValue(data, "TargetDomainName"));
                 string workstation = GetValue(data, "WorkstationName");
 
                 if (!int.TryParse(GetValue(data, "LogonType"), out int logonType))
                     return;
 
                 if (eventId == 4624)
+                {
                     HandleSuccess(user, ip, workstation, logonType);
+                }
                 else
-                    HandleFailure(user, ip, workstation, logonType);
+                {
+                    string reason = LogonFailureReason.Describe(
+                        GetValue(data, "Status"),
+                        GetValue(data, "SubStatus"));
+                    HandleFailure(
+                        user,
+                        ip,
+                        workstation,
+                        logonType,
+                        reason,
+                        GetValue(data, "AuthenticationPackageName"),
+                        GetValue(data, "LogonProcessName"),
+                        GetValue(data, "ProcessName"));
+                }
             }
             catch (Exception ex)
             {
@@ -139,6 +160,15 @@ namespace RdpMonitorApp
         private static string GetClientIp(IReadOnlyDictionary<string, string> data)
             => IpMatcher.Normalize(GetValue(data, "IpAddress"));
 
+        private static string FormatAccount(string user, string domain)
+        {
+            if (string.IsNullOrWhiteSpace(user) || user == "-")
+                return "-";
+            if (string.IsNullOrWhiteSpace(domain) || domain == "-")
+                return user;
+            return $"{domain}\\{user}";
+        }
+
         private void HandleSuccess(string user, string ip, string workstation, int logonType)
         {
             if (!_successLogonTypes.Contains(logonType))
@@ -146,20 +176,43 @@ namespace RdpMonitorApp
 
             LogSuccess(user, ip, workstation, logonType.ToString());
 
+            string? alert = null;
+            int recentFailures = _failCounter.GetRecentFailureCount(ip);
+            if (recentFailures >= _failCounter.Threshold)
+            {
+                string message =
+                    $"⚠️ Успешный вход с IP {ip} (пользователь {user}) после {recentFailures} неудачных попыток " +
+                    $"за последние {_successAlertWindowMinutes} мин. Возможен подбор пароля.";
+                Console.WriteLine(message);
+                _logger?.Log(message);
+                alert = message;
+            }
+
             _failCounter.ResetForIp(ip);
 
             if (_networkDisabled)
                 RestoreNetwork(user, ip);
+
+            if (alert != null)
+                RaiseAlert(alert);
         }
 
-        private void HandleFailure(string user, string ip, string workstation, int logonType)
+        private void HandleFailure(
+            string user,
+            string ip,
+            string workstation,
+            int logonType,
+            string reason,
+            string authPackage,
+            string logonProcess,
+            string processName)
         {
             if (!_failureLogonTypes.Contains(logonType))
                 return;
 
-            LogFailure(user, ip, workstation, logonType.ToString());
+            LogFailure(user, ip, workstation, logonType.ToString(), reason, authPackage, logonProcess, processName);
 
-            if (_failCounter.RegisterFail(ip))
+            if (_failCounter.RegisterFail(ip, user, reason))
                 HandleThresholdReached(ip);
         }
 
@@ -285,15 +338,25 @@ namespace RdpMonitorApp
         private void LogSuccess(string user, string ip, string workstation, string logonType)
         {
             string localInfo = string.IsNullOrEmpty(_localIpAddress) ? "" : $" → {_localIpAddress}";
-            string message = $"✅ УСПЕШНЫЙ ВХОД | Пользователь: {user,-20} | IP: {ip,-15} | Рабочая станция: {workstation} | LogonType: {logonType}{localInfo}";
+            string message = $"✅ УСПЕШНЫЙ ВХОД | Пользователь: {user} | IP: {ip} | Рабочая станция: {workstation} | LogonType: {logonType}{localInfo}";
             Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] {message}");
             _logger?.Log(message);
         }
 
-        private void LogFailure(string user, string ip, string workstation, string logonType)
+        private void LogFailure(
+            string user,
+            string ip,
+            string workstation,
+            string logonType,
+            string reason,
+            string authPackage,
+            string logonProcess,
+            string processName)
         {
             string localInfo = string.IsNullOrEmpty(_localIpAddress) ? "" : $" → {_localIpAddress}";
-            string message = $"❌ НЕУДАЧНАЯ ПОПЫТКА | Пользователь: {user,-20} | IP: {ip,-15} | Рабочая станция: {workstation} | LogonType: {logonType}{localInfo}";
+            string message =
+                $"❌ НЕУДАЧНАЯ ПОПЫТКА | Пользователь: {user} | IP: {ip} | Рабочая станция: {workstation} | LogonType: {logonType} | " +
+                $"Причина: {reason} | Аутентификация: {authPackage} | LogonProcess: {logonProcess} | Процесс: {processName}{localInfo}";
             Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] {message}");
             _logger?.Log(message);
         }
