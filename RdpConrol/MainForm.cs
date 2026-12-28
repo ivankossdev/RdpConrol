@@ -11,10 +11,13 @@ namespace RdpMonitorApp
 {
     internal sealed class MainForm : Form
     {
+        private const int MaxDisplayedRows = 1_000;
+
         private readonly RichTextBox _logBox = new();
         private readonly DataGridView _statsGrid = new();
         private readonly DataGridView _userStatsGrid = new();
         private readonly DataGridView _blockedGrid = new();
+        private readonly TabPage _statsTab = new("Неудачные попытки");
         private readonly TabPage _userStatsTab = new("Логины (0)");
         private readonly TabPage _blockedTab = new("Заблокированные IP (0)");
         private readonly Label _statusLabel = new();
@@ -138,8 +141,8 @@ namespace RdpMonitorApp
             statsGroup.Controls.Add(_statsGrid);
 
             var tabs = new TabControl { Dock = DockStyle.Fill };
-            var statsTab = new TabPage("Неудачные попытки") { Padding = new Padding(4) };
-            statsTab.Controls.Add(statsGroup);
+            _statsTab.Padding = new Padding(4);
+            _statsTab.Controls.Add(statsGroup);
 
             _userStatsTab.Padding = new Padding(4);
             var userStatsGroup = new GroupBox
@@ -235,7 +238,7 @@ namespace RdpMonitorApp
             blockedGroup.Controls.Add(_blockedGrid);
             _blockedTab.Controls.Add(blockedGroup);
 
-            tabs.TabPages.Add(statsTab);
+            tabs.TabPages.Add(_statsTab);
             tabs.TabPages.Add(_userStatsTab);
             tabs.TabPages.Add(_blockedTab);
             _split.Panel2.Controls.Add(tabs);
@@ -616,11 +619,13 @@ namespace RdpMonitorApp
                 return;
 
             var blocks = _firewallBlocker.GetBlocks();
+            int totalBlocks = blocks.Count;
+            int shownBlocks = Math.Min(totalBlocks, MaxDisplayedRows);
             _blockedGrid.SuspendLayout();
             try
             {
                 _blockedGrid.Rows.Clear();
-                foreach (var block in blocks)
+                foreach (var block in blocks.Take(MaxDisplayedRows))
                 {
                     _blockedGrid.Rows.Add(
                         block.Ip,
@@ -632,7 +637,7 @@ namespace RdpMonitorApp
                 _blockedGrid.ResumeLayout();
             }
 
-            _blockedTab.Text = $"Заблокированные IP ({blocks.Count})";
+            _blockedTab.Text = FormatTabTitle("Заблокированные IP", shownBlocks, totalBlocks);
         }
 
         private void BlockedGrid_CellDoubleClick(object? sender, DataGridViewCellEventArgs e)
@@ -669,6 +674,7 @@ namespace RdpMonitorApp
             if (text.Length == 0)
                 return;
 
+            _logBox.AppendText(text);
             if (_logBox.TextLength > 400_000)
             {
                 int removeCount = _logBox.TextLength - 200_000;
@@ -676,7 +682,6 @@ namespace RdpMonitorApp
                 _logBox.SelectedText = string.Empty;
             }
 
-            _logBox.AppendText(text);
             _logBox.SelectionStart = _logBox.TextLength;
             _logBox.ScrollToCaret();
         }
@@ -687,11 +692,16 @@ namespace RdpMonitorApp
                 return;
 
             var stats = _monitor.GetStatistics();
+            int totalIps = stats.Count;
+            int shownIps = Math.Min(totalIps, MaxDisplayedRows);
             _statsGrid.SuspendLayout();
             try
             {
                 _statsGrid.Rows.Clear();
-                foreach (var kvp in stats.OrderByDescending(k => k.Value.Count).ThenBy(k => k.Key))
+                foreach (var kvp in stats
+                             .OrderByDescending(k => k.Value.Count)
+                             .ThenBy(k => k.Key)
+                             .Take(MaxDisplayedRows))
                 {
                     string ip = kvp.Key + (_monitor.IsWhiteListed(kvp.Key) ? " (белый)" : "");
                     _statsGrid.Rows.Add(ip, kvp.Value.Count, kvp.Value.LastAttempt.ToString("HH:mm:ss"));
@@ -702,12 +712,16 @@ namespace RdpMonitorApp
                 _statsGrid.ResumeLayout();
             }
 
+            _statsTab.Text = FormatTabTitle("Неудачные попытки", shownIps, totalIps);
+
             var userStats = _monitor.GetUserStatistics();
+            int totalUsers = userStats.Count;
+            int shownUsers = Math.Min(totalUsers, MaxDisplayedRows);
             _userStatsGrid.SuspendLayout();
             try
             {
                 _userStatsGrid.Rows.Clear();
-                foreach (var stat in userStats)
+                foreach (var stat in userStats.Take(MaxDisplayedRows))
                 {
                     _userStatsGrid.Rows.Add(
                         stat.User,
@@ -722,10 +736,17 @@ namespace RdpMonitorApp
                 _userStatsGrid.ResumeLayout();
             }
 
-            _userStatsTab.Text = $"Логины ({userStats.Count})";
+            _userStatsTab.Text = FormatTabTitle("Логины", shownUsers, totalUsers);
 
             if (_settings != null)
                 _statusLabel.Text = BuildStatus(_settings);
+        }
+
+        private static string FormatTabTitle(string title, int shown, int total)
+        {
+            if (total == 0)
+                return title;
+            return shown < total ? $"{title} ({shown} из {total})" : $"{title} ({total})";
         }
 
         private string BuildStatus(AppSettings settings)

@@ -16,6 +16,9 @@ namespace RdpMonitorApp
     /// </summary>
     public sealed class FirewallBlocker
     {
+        /// <summary>Максимум одновременно активных правил блокировки, созданных приложением.</summary>
+        public const int MaxActiveBlocks = 1_000;
+
         private const string RulePrefix = "RdpConrol_Block_";
         private const string BlockIpVariable = "RDP_CONROL_BLOCK_IP";
         private const string RuleNameVariable = "RDP_CONROL_FIREWALL_RULE";
@@ -76,9 +79,17 @@ namespace RdpMonitorApp
             DateTime newUntil;
             lock (_lock)
             {
+                var now = DateTime.UtcNow;
                 var existing = _blocks.FirstOrDefault(b => b.Ip.Equals(normalized, StringComparison.OrdinalIgnoreCase));
+                if (existing == null && _blocks.Count(b => b.BlockedUntilUtc > now) >= MaxActiveBlocks)
+                {
+                    error = $"Достигнут лимит активных блокировок IP ({MaxActiveBlocks}). " +
+                            "Новые IP не добавляются, пока не истекут или не будут сняты старые блокировки.";
+                    return false;
+                }
+
                 ruleName = existing?.RuleName ?? BuildRuleName(normalized);
-                newUntil = DateTime.UtcNow.Add(duration);
+                newUntil = now.Add(duration);
                 if (existing != null && existing.BlockedUntilUtc > newUntil)
                     newUntil = existing.BlockedUntilUtc;
             }
@@ -194,12 +205,27 @@ namespace RdpMonitorApp
             error = "";
             var now = DateTime.UtcNow;
             List<BlockedIpInfo> active;
+            int dropped = 0;
             lock (_lock)
             {
                 _blocks.RemoveAll(b => b.BlockedUntilUtc <= now);
+                if (_blocks.Count > MaxActiveBlocks)
+                {
+                    var kept = _blocks
+                        .OrderBy(b => b.BlockedUntilUtc)
+                        .Take(MaxActiveBlocks)
+                        .ToList();
+                    dropped = _blocks.Count - kept.Count;
+                    _blocks.Clear();
+                    _blocks.AddRange(kept);
+                }
+
                 SaveStateLocked();
                 active = _blocks.Select(Clone).ToList();
             }
+
+            if (dropped > 0)
+                Console.WriteLine($"Активных блокировок было больше лимита {MaxActiveBlocks}; лишние {dropped} удалены.");
 
             const string removeAllScript = """
                 $ErrorActionPreference = 'Stop'

@@ -49,6 +49,36 @@ public class FirewallBlockerTests
     }
 
     [Fact]
+    public void BlockIp_RejectsWhenActiveBlockLimitIsReached()
+    {
+        string stateFile = NewTempStateFile();
+        try
+        {
+            var saved = new List<BlockedIpInfo>();
+            for (int i = 0; i < FirewallBlocker.MaxActiveBlocks; i++)
+            {
+                saved.Add(new BlockedIpInfo
+                {
+                    Ip = $"10.0.{(i >> 8) & 255}.{i & 255}",
+                    RuleName = $"RdpConrol_Block_{i}",
+                    BlockedUntilUtc = DateTime.UtcNow.AddMinutes(10)
+                });
+            }
+            File.WriteAllText(stateFile, JsonSerializer.Serialize(saved));
+
+            var blocker = new FirewallBlocker(stateFile);
+            Assert.False(blocker.BlockIp("203.0.113.5", TimeSpan.FromMinutes(1), out string error));
+            Assert.Contains("лимит", error);
+            Assert.Equal(FirewallBlocker.MaxActiveBlocks, blocker.GetBlocks().Count);
+        }
+        finally
+        {
+            if (File.Exists(stateFile))
+                File.Delete(stateFile);
+        }
+    }
+
+    [Fact]
     public void Constructor_LoadsSavedBlocks()
     {
         string stateFile = NewTempStateFile();

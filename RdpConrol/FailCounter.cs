@@ -13,6 +13,17 @@ namespace RdpMonitorApp
 
     public class FailCounter
     {
+        /// <summary>Максимум IP-адресов, для которых одновременно хранятся счётчики.</summary>
+        public const int MaxTrackedIps = 10_000;
+
+        /// <summary>Максимум пар «логин — IP» в статистике.</summary>
+        public const int MaxTrackedUserEntries = 20_000;
+
+        /// <summary>Максимум отметок времени, хранимых для одной пары «логин — IP».</summary>
+        public const int MaxSamplesPerUserEntry = 2_000;
+
+        private static readonly TimeSpan PruneInterval = TimeSpan.FromSeconds(30);
+
         private readonly object _lock = new();
         private readonly Dictionary<string, List<DateTime>> _attempts = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, List<DateTime>> _failureHistory = new(StringComparer.OrdinalIgnoreCase);
@@ -85,6 +96,10 @@ namespace RdpMonitorApp
 
                 history.Add(now);
                 history.RemoveAll(t => now - t > _successAlertWindow);
+                // Для оповещения достаточно знать, что порог набран: храним не больше порога
+                // последних отметок, иначе один IP может занять память миллионами записей.
+                if (history.Count > _threshold)
+                    history.RemoveRange(0, history.Count - _threshold);
 
                 string userKey = BuildUserKey(ip, user);
                 if (!_userAttempts.TryGetValue(userKey, out var userEntry))
@@ -97,8 +112,11 @@ namespace RdpMonitorApp
                 userEntry.Reason = reason;
                 userEntry.Attempts.Add(now);
                 userEntry.Attempts.RemoveAll(t => now - t > _window);
+                if (userEntry.Attempts.Count > MaxSamplesPerUserEntry)
+                    userEntry.Attempts.RemoveRange(0, userEntry.Attempts.Count - MaxSamplesPerUserEntry);
 
                 PruneStaleEntries(now);
+                EnforceCapacityLimits();
 
                 if (list.Count >= _threshold)
                 {
@@ -213,14 +231,10 @@ namespace RdpMonitorApp
 
         private void PruneStaleEntries(DateTime now)
         {
-            // Убираем записи по «давно молчащим» IP, чтобы словари не росли бесконечно.
-            if (_attempts.Count <= 1000 &&
-                _userAttempts.Count <= 1000 &&
-                _failureHistory.Count <= 1000 &&
-                now - _lastGlobalPrune <= _window)
-            {
+            // Полную чистку делаем не чаще раза в PruneInterval, чтобы поток событий
+            // не заставлял перебирать все словари на каждой попытке входа.
+            if (now - _lastGlobalPrune < PruneInterval)
                 return;
-            }
 
             foreach (string key in _attempts.Keys.ToList())
             {
@@ -247,6 +261,36 @@ namespace RdpMonitorApp
             }
 
             _lastGlobalPrune = now;
+        }
+
+        private void EnforceCapacityLimits()
+        {
+            TrimOldest(_attempts, static list => list.Count > 0 ? list[^1] : DateTime.MinValue,
+                MaxTrackedIps, MaxTrackedIps / 10);
+            TrimOldest(_failureHistory, static list => list.Count > 0 ? list[^1] : DateTime.MinValue,
+                MaxTrackedIps, MaxTrackedIps / 10);
+            TrimOldest(_userAttempts, static entry => entry.Attempts.Count > 0 ? entry.Attempts[^1] : DateTime.MinValue,
+                MaxTrackedUserEntries, MaxTrackedUserEntries / 10);
+        }
+
+        private static void TrimOldest<T>(
+            Dictionary<string, T> entries,
+            Func<T, DateTime> lastUsed,
+            int maxCount,
+            int batch)
+        {
+            if (entries.Count <= maxCount)
+                return;
+
+            int removeCount = entries.Count - maxCount + batch;
+            var keysToRemove = entries
+                .OrderBy(kvp => lastUsed(kvp.Value))
+                .Take(removeCount)
+                .Select(kvp => kvp.Key)
+                .ToList();
+
+            foreach (string key in keysToRemove)
+                entries.Remove(key);
         }
 
         private sealed class UserAttemptEntry

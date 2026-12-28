@@ -181,8 +181,8 @@ namespace RdpMonitorApp
             if (recentFailures >= _failCounter.Threshold)
             {
                 string message =
-                    $"⚠️ Успешный вход с IP {ip} (пользователь {user}) после {recentFailures} неудачных попыток " +
-                    $"за последние {_successAlertWindowMinutes} мин. Возможен подбор пароля.";
+                    $"⚠️ Успешный вход с IP {ip} (пользователь {user}) после серии неудачных попыток " +
+                    $"(не менее {recentFailures} за последние {_successAlertWindowMinutes} мин.). Возможен подбор пароля.";
                 Console.WriteLine(message);
                 _logger?.Log(message);
                 alert = message;

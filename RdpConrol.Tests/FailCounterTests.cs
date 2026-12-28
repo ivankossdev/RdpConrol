@@ -91,6 +91,45 @@ public class FailCounterTests
     }
 
     [Fact]
+    public void TrackedIps_AreCapped()
+    {
+        var counter = new FailCounter(1_000_000, 5, Array.Empty<string>());
+        int total = FailCounter.MaxTrackedIps + 500;
+
+        for (int i = 0; i < total; i++)
+        {
+            string ip = $"10.{(i >> 16) & 255}.{(i >> 8) & 255}.{i & 255}";
+            counter.RegisterFail(ip, "user", "Неверный пароль (0xC000006A)");
+        }
+
+        Assert.True(counter.GetStatistics().Count <= FailCounter.MaxTrackedIps);
+    }
+
+    [Fact]
+    public void TrackedUserEntries_AreCapped()
+    {
+        var counter = new FailCounter(1_000_000, 5, Array.Empty<string>());
+        int total = FailCounter.MaxTrackedUserEntries + 500;
+
+        for (int i = 0; i < total; i++)
+            counter.RegisterFail("10.0.0.1", $"user{i}", "Неверный пароль (0xC000006A)");
+
+        Assert.True(counter.GetUserStatistics().Count <= FailCounter.MaxTrackedUserEntries);
+    }
+
+    [Fact]
+    public void SamplesPerUserEntry_AreCapped()
+    {
+        var counter = new FailCounter(1_000_000, 5, Array.Empty<string>());
+
+        for (int i = 0; i < FailCounter.MaxSamplesPerUserEntry + 500; i++)
+            counter.RegisterFail("10.0.0.1", "alice", "Неверный пароль (0xC000006A)");
+
+        var stat = Assert.Single(counter.GetUserStatistics());
+        Assert.Equal(FailCounter.MaxSamplesPerUserEntry, stat.Count);
+    }
+
+    [Fact]
     public void Constructor_RejectsInvalidSuccessAlertWindow()
     {
         Assert.Throws<ArgumentOutOfRangeException>(() =>
