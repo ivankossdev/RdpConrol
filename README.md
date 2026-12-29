@@ -92,6 +92,23 @@ Restart-Service RdpConrol
 
 Если `appsettings.json` отсутствует, используются значения по умолчанию (`ActionType = FirewallBlock`, блокировка на 30 минут, порог 5 за 5 минут).
 
+## Релизы
+
+Готовые сборки публикуются в разделе [Releases](https://github.com/ivankossdev/RdpConrol/releases). При пуше тега вида `v*` workflow `.github/workflows/release.yml` автоматически собирает:
+
+- `RdpConrol-<тег>-win-x64.exe` — self-contained single-file exe (среда выполнения внутри, .NET 10 устанавливать не нужно);
+- `RdpConrol-<тег>-win-x64.zip` — тот же exe вместе с `appsettings.json`, скриптами службы, README и LICENSE;
+- `RdpConrol-<тег>-SHA256SUMS.txt` — контрольные суммы.
+
+Чтобы выпустить новую версию, создайте и отправьте тег:
+
+```powershell
+git tag -a v1.1.0 -m "RdpConrol v1.1.0"
+git push origin v1.1.0
+```
+
+Workflow также можно запустить вручную из GitHub Actions, указав тег.
+
 ## Конфигурация (`appsettings.json`)
 
 ```json
@@ -210,4 +227,4 @@ Restart-Service RdpConrol
 
 ## Лицензия
 
-Проект распространяется свободно. Автор не несёт ответственности за последствия использования.
+Проект распространяется по лицензии [MIT](LICENSE).
