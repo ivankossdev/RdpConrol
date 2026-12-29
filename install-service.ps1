@@ -23,10 +23,9 @@ if (-not (Test-Path -LiteralPath $ExePath)) {
 
 $exe = (Resolve-Path -LiteralPath $ExePath).Path
 $exeDirectory = Split-Path -Parent $exe
-foreach ($requiredFile in @("RdpConrol.dll", "RdpConrol.runtimeconfig.json", "appsettings.json")) {
-    if (-not (Test-Path -LiteralPath (Join-Path $exeDirectory $requiredFile))) {
-        Write-Warning "Рядом с exe не найден $requiredFile. Скопируйте в каталог службы всё содержимое выходной папки."
-    }
+$runtimeConfig = Join-Path $exeDirectory "RdpConrol.runtimeconfig.json"
+if ((Test-Path -LiteralPath $runtimeConfig) -and (-not (Test-Path -LiteralPath (Join-Path $exeDirectory "RdpConrol.dll")))) {
+    Write-Warning "Рядом с exe найден RdpConrol.runtimeconfig.json, но отсутствует RdpConrol.dll. Скопируйте всё содержимое выходной папки."
 }
 
 if (Get-Service -Name $serviceName -ErrorAction SilentlyContinue) {

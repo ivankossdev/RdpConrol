@@ -60,6 +60,18 @@ dotnet test RdpConrol.sln -c Release
 .\install-service.ps1
 ```
 
+Если PowerShell отказывается запускать скрипт с ошибкой «выполнение сценариев отключено в этой системе», обойдите политику только для одного процесса — системная настройка `ExecutionPolicy` при этом не меняется:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File ".\install-service.ps1"
+```
+
+Для запуска из репозитория при необходимости добавьте `-ExePath`:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File ".\install-service.ps1" -ExePath ".\RdpConrol\bin\Release\net10.0-windows\RdpConrol.exe"
+```
+
 В папке публикации/релиза скрипт лежит рядом с `RdpConrol.exe`, поэтому `-ExePath` можно не указывать. При запуске из репозитория без параметра скрипт ищет exe в каталоге сборки `RdpConrol\bin\Release\net10.0-windows`. Если exe лежит в другом месте, укажите его явно:
 
 ```powershell
