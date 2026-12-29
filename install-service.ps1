@@ -8,7 +8,13 @@ $ErrorActionPreference = "Stop"
 $serviceName = "RdpConrol"
 
 if ([string]::IsNullOrWhiteSpace($ExePath)) {
-    $ExePath = Join-Path $PSScriptRoot "RdpConrol\bin\Release\net10.0-windows\RdpConrol.exe"
+    $sameFolderExe = Join-Path $PSScriptRoot "RdpConrol.exe"
+    if (Test-Path -LiteralPath $sameFolderExe) {
+        $ExePath = $sameFolderExe
+    }
+    else {
+        $ExePath = Join-Path $PSScriptRoot "RdpConrol\bin\Release\net10.0-windows\RdpConrol.exe"
+    }
 }
 
 if (-not (Test-Path -LiteralPath $ExePath)) {
