@@ -32,6 +32,18 @@ namespace RdpMonitorApp
 
             try
             {
+                // SCM не запускает две службы одновременно, но вручную можно
+                // запустить второй процесс с --service. Он не должен ни писать
+                // в тот же журнал, ни выполнять защитные действия параллельно.
+                using var instanceGuard = new ProcessInstanceLease(ControlProtocol.ServiceInstanceLeaseName);
+                if (!instanceGuard.IsAcquired)
+                {
+                    const string message = "Служба RdpConrol уже запущена в другом процессе. Повторный запуск остановлен.";
+                    ServiceDiagnostics.Write(message);
+                    Console.Error.WriteLine(message);
+                    return 1;
+                }
+
                 using var service = new RdpConrolWindowsService(logBuffer);
                 ServiceBase.Run(service);
                 return 0;

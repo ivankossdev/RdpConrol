@@ -130,6 +130,76 @@ public class ServiceInfrastructureTests
         Assert.Equal(2, stat.Count);
     }
 
+    [Fact]
+    public void ProcessInstanceLease_AllowsOnlyOneOwner_AndCanBeReacquiredAfterDispose()
+    {
+        string name = @"Local\RdpConrol.Test." + Guid.NewGuid().ToString("N");
+
+        using (var first = new ProcessInstanceLease(name))
+        {
+            Assert.True(first.IsAcquired);
+
+            using (var second = new ProcessInstanceLease(name))
+            {
+                Assert.False(second.IsAcquired);
+            }
+
+            using (var stillBusy = new ProcessInstanceLease(name))
+            {
+                Assert.False(stillBusy.IsAcquired);
+            }
+        }
+
+        using var afterRelease = new ProcessInstanceLease(name);
+        Assert.True(afterRelease.IsAcquired);
+    }
+
+    [Fact]
+    public async Task ControlPipe_TransmitsNewServiceLogEntries()
+    {
+        string pipeName = "RdpConrol.Test." + Guid.NewGuid().ToString("N");
+        var log = new ServiceLogBuffer();
+        var handler = new FakeControlHandler(log);
+
+        using var server = new ControlPipeServer(handler, CreateCurrentUserPipeSecurity(), pipeName);
+        var client = new ControlPipeClient(pipeName);
+
+        log.AddLine("first service event");
+        log.AddLine("second service event");
+
+        ControlResponse first = await client.SendAsync(
+            new ControlRequest
+            {
+                Action = ControlProtocol.ActionGetSnapshot,
+                SinceLogSequence = 0
+            },
+            TimeSpan.FromSeconds(3),
+            TimeSpan.FromSeconds(3));
+
+        Assert.True(first.Success);
+        Assert.Equal(
+            new[] { "first service event", "second service event" },
+            first.Snapshot!.LogEntries.Select(entry => entry.Message));
+        Assert.Equal(2, first.Snapshot.LastLogSequence);
+
+        log.AddLine("third service event");
+
+        ControlResponse second = await client.SendAsync(
+            new ControlRequest
+            {
+                Action = ControlProtocol.ActionGetSnapshot,
+                SinceLogSequence = first.Snapshot.LastLogSequence
+            },
+            TimeSpan.FromSeconds(3),
+            TimeSpan.FromSeconds(3));
+
+        Assert.True(second.Success);
+        Assert.Equal(
+            new[] { "third service event" },
+            second.Snapshot!.LogEntries.Select(entry => entry.Message));
+        Assert.Equal(3, second.Snapshot.LastLogSequence);
+    }
+
     private static PipeSecurity CreateCurrentUserPipeSecurity()
     {
         SecurityIdentifier? user = WindowsIdentity.GetCurrent().User;
@@ -156,6 +226,7 @@ public class ServiceInfrastructureTests
         public ControlResponse HandleRequest(ControlRequest request)
         {
             LastRequest = request;
+            var (logEntries, lastLogSequence) = Log.GetSince(request.SinceLogSequence);
             return new ControlResponse
             {
                 Success = true,
@@ -164,6 +235,8 @@ public class ServiceInfrastructureTests
                     SessionId = Guid.NewGuid(),
                     Settings = new AppSettings(),
                     IncludesDetails = request.IncludeDetails,
+                    LogEntries = logEntries,
+                    LastLogSequence = lastLogSequence,
                     IpTotalCount = 1,
                     IpStatistics = new[]
                     {

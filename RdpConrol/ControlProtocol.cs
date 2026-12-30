@@ -7,6 +7,7 @@ namespace RdpMonitorApp
     {
         public const string ServiceName = "RdpConrol";
         public const string PipeName = "RdpConrol.Control.v1";
+        public const string ServiceInstanceLeaseName = @"Global\RdpConrol.Service.SingleInstance";
 
         public const string ActionGetSnapshot = "GetSnapshot";
         public const string ActionUpdateSettings = "UpdateSettings";
